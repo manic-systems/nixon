@@ -1,18 +1,18 @@
 [package]
-name         = "nixon-ffi"
-version      = "0.1.0"
-edition      = "2024"
-rust-version = "1.97"
-description  = "C bindings for the Nixon Nix parser"
-license      = "EUPL-1.2"
-repository   = "https://github.com/manic-systems/nixon"
-publish      = false
+name                   = "nixon-ffi"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+description            = "C bindings for the Nixon Nix parser"
+license.workspace      = true
+repository.workspace   = true
+publish                = false
 
 [lib]
 crate-type = [ "cdylib", "staticlib", "rlib" ]
 
 [dependencies]
-nixon = { path = "../nixon" }
+nixon.workspace = true
 
 [lints.rust]
 missing_docs           = "warn"
