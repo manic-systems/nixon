@@ -29,7 +29,6 @@ jobs:
     with:
       stage: prepare
       assets: false
-      version-command: nix run nixpkgs#fq -- -r .package.version crates/nixon/Cargo.toml
 
   publish:
     name: Publish
