@@ -100,7 +100,7 @@ pub struct NixonDocument {
 /// must be valid for reads of that many bytes. The input memory must not change
 /// during this call.
 #[unsafe(no_mangle)]
-pub unsafe extern fn nixon_parse(
+pub unsafe extern "C" fn nixon_parse(
   source: *const u8,
   source_len: usize,
   document: *mut *mut NixonDocument,
@@ -230,7 +230,7 @@ fn diagnostic_kind(kind: DiagnosticKind) -> u8 {
 /// `document` must be null or a live handle returned by [`nixon_parse`] that
 /// has not already been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern fn nixon_document_free(document: *mut NixonDocument) {
+pub unsafe extern "C" fn nixon_document_free(document: *mut NixonDocument) {
   if !document.is_null() {
     // SAFETY: the caller transfers the unique live allocation back to Rust.
     drop(unsafe { Box::from_raw(document) });
@@ -243,7 +243,7 @@ pub unsafe extern fn nixon_document_free(document: *mut NixonDocument) {
 ///
 /// `document` must point to a live [`NixonDocument`].
 #[unsafe(no_mangle)]
-pub unsafe extern fn nixon_document_is_valid(
+pub unsafe extern "C" fn nixon_document_is_valid(
   document: *const NixonDocument,
 ) -> u8 {
   if document.is_null() {
@@ -259,7 +259,7 @@ pub unsafe extern fn nixon_document_is_valid(
 ///
 /// `document` must point to a live [`NixonDocument`].
 #[unsafe(no_mangle)]
-pub unsafe extern fn nixon_document_element_count(
+pub unsafe extern "C" fn nixon_document_element_count(
   document: *const NixonDocument,
 ) -> usize {
   if document.is_null() {
@@ -276,7 +276,7 @@ pub unsafe extern fn nixon_document_element_count(
 /// `document` must point to a live [`NixonDocument`], and `element` must be
 /// valid for writes.
 #[unsafe(no_mangle)]
-pub unsafe extern fn nixon_document_element(
+pub unsafe extern "C" fn nixon_document_element(
   document: *const NixonDocument,
   id: u32,
   element: *mut NixonElement,
@@ -299,7 +299,7 @@ pub unsafe extern fn nixon_document_element(
 ///
 /// `document` must point to a live [`NixonDocument`].
 #[unsafe(no_mangle)]
-pub unsafe extern fn nixon_document_diagnostic_count(
+pub unsafe extern "C" fn nixon_document_diagnostic_count(
   document: *const NixonDocument,
 ) -> usize {
   if document.is_null() {
@@ -318,7 +318,7 @@ pub unsafe extern fn nixon_document_diagnostic_count(
 /// `document` must point to a live [`NixonDocument`], and `diagnostic` must be
 /// valid for writes.
 #[unsafe(no_mangle)]
-pub unsafe extern fn nixon_document_diagnostic(
+pub unsafe extern "C" fn nixon_document_diagnostic(
   document: *const NixonDocument,
   id: usize,
   diagnostic: *mut NixonDiagnostic,
