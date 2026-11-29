@@ -43,6 +43,10 @@ impl Token {
 }
 
 /// Creates a streaming tokenizer over `source`.
+///
+/// # Panics
+///
+/// Iteration panics if the next token ends after [`TextSize::MAX`] bytes.
 #[must_use]
 pub fn tokenize(source: &str) -> Tokenizer<'_> {
   Tokenizer::new(source)
@@ -427,12 +431,9 @@ impl<'src> Tokenizer<'src> {
       Some(self.make_token(SyntaxKind::PathFragment, start))
     }
   }
-}
 
-impl Iterator for Tokenizer<'_> {
-  type Item = Token;
-
-  fn next(&mut self) -> Option<Self::Item> {
+  // Check the end offset before you return a token from an oversized source.
+  pub(crate) fn next_compact(&mut self) -> Option<Token> {
     if self.finished {
       return None;
     }
@@ -452,6 +453,19 @@ impl Iterator for Tokenizer<'_> {
         return token;
       }
     }
+  }
+}
+
+impl Iterator for Tokenizer<'_> {
+  type Item = Token;
+
+  fn next(&mut self) -> Option<Self::Item> {
+    let token = self.next_compact()?;
+    assert!(
+      self.position <= TextSize::MAX.as_usize(),
+      "token end offset exceeds the supported range"
+    );
+    Some(token)
   }
 }
 

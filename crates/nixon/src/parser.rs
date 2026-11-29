@@ -1,3 +1,5 @@
+use core::iter::from_fn;
+
 use crate::{
   Diagnostic,
   DiagnosticKind,
@@ -70,7 +72,7 @@ pub fn parse(source: &str) -> Result<Document<'_>, InputError> {
 /// Returns [`InputError::TooLarge`] when the source cannot be represented with
 /// compact offsets. Syntax errors are retained in the returned document.
 pub fn parse_syntax(source: &str) -> Result<Document<'_>, InputError> {
-  if source.len() > u32::MAX as usize {
+  if source.len() > TextSize::MAX.as_usize() {
     return Err(InputError::TooLarge);
   }
   Parser::new(source).parse()
@@ -560,9 +562,8 @@ impl<'src> Parser<'src> {
     if index == 0 {
       return self.current.kind();
     }
-    self
-      .tokenizer
-      .clone()
+    let mut tokenizer = self.tokenizer.clone();
+    from_fn(|| tokenizer.next_compact())
       .filter(|token| !token.kind().is_trivia())
       .nth(index - 1)
       .map_or(SyntaxKind::Eof, |token| token.kind())
@@ -667,7 +668,9 @@ fn next_significant(
   trivia: &mut Vec<Token>,
 ) -> Token {
   loop {
-    let token = tokenizer.next().unwrap_or(Token::eof(TextSize::new(0)));
+    let token = tokenizer
+      .next_compact()
+      .unwrap_or(Token::eof(TextSize::new(0)));
     if token.kind().is_trivia() {
       trivia.push(token);
     } else {
