@@ -1,14 +1,17 @@
 use core::{
   fmt,
   iter::FusedIterator,
+  mem,
 };
 
 use crate::{
   Diagnostic,
+  InputError,
   Severity,
   SyntaxKind,
   TextRange,
   TextSize,
+  Token,
 };
 
 const NONE: u32 = u32::MAX;
@@ -34,17 +37,17 @@ impl ElementId {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RawElement {
-  pub(crate) kind: SyntaxKind,
-  range:           [u8; 8],
-  parent:          [u8; 3],
-  next_sibling:    [u8; 3],
+struct RawElement {
+  kind:         SyntaxKind,
+  range:        [u8; 8],
+  parent:       [u8; 3],
+  next_sibling: [u8; 3],
 }
 
 const _: () = assert!(size_of::<RawElement>() == 15);
 
 impl RawElement {
-  pub(crate) fn new(kind: SyntaxKind, range: TextRange, parent: u32) -> Self {
+  const fn new(kind: SyntaxKind, range: TextRange, parent: u32) -> Self {
     Self {
       kind,
       range: encode_range(range),
@@ -53,38 +56,38 @@ impl RawElement {
     }
   }
 
-  fn range(self) -> TextRange {
+  const fn range(self) -> TextRange {
     decode_range(self.range)
   }
 
-  fn set_range(&mut self, range: TextRange) {
+  const fn set_range(&mut self, range: TextRange) {
     self.range = encode_range(range);
   }
 
-  fn parent(self) -> u32 {
+  const fn parent(self) -> u32 {
     decode_link(self.parent)
   }
 
-  fn next_sibling(self) -> u32 {
+  const fn next_sibling(self) -> u32 {
     decode_link(self.next_sibling)
   }
 
-  fn set_next_sibling(&mut self, sibling: u32) {
+  const fn set_next_sibling(&mut self, sibling: u32) {
     self.next_sibling = encode_link(sibling);
   }
 }
 
-fn encode_link(link: u32) -> [u8; 3] {
+const fn encode_link(link: u32) -> [u8; 3] {
   let bytes = if link == NONE { COMPACT_NONE } else { link }.to_le_bytes();
   [bytes[0], bytes[1], bytes[2]]
 }
 
-fn decode_link(bytes: [u8; 3]) -> u32 {
+const fn decode_link(bytes: [u8; 3]) -> u32 {
   let value = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
   if value == COMPACT_NONE { NONE } else { value }
 }
 
-fn encode_range(range: TextRange) -> [u8; 8] {
+const fn encode_range(range: TextRange) -> [u8; 8] {
   let start = range.start().get().to_le_bytes();
   let end = range.end().get().to_le_bytes();
   [
@@ -92,7 +95,7 @@ fn encode_range(range: TextRange) -> [u8; 8] {
   ]
 }
 
-fn decode_range(bytes: [u8; 8]) -> TextRange {
+const fn decode_range(bytes: [u8; 8]) -> TextRange {
   TextRange::new(
     TextSize::new(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
     TextSize::new(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])),
@@ -103,7 +106,7 @@ const CHUNK_SHIFT: usize = 12;
 const CHUNK_LEN: usize = 1 << CHUNK_SHIFT;
 const CHUNK_MASK: usize = CHUNK_LEN - 1;
 
-pub(crate) struct ElementStore {
+pub struct ElementStore {
   chunks: Box<[Box<[RawElement]>]>,
   len:    usize,
 }
@@ -123,7 +126,7 @@ impl ElementStore {
 struct ElementBuilder {
   chunks:  Vec<Box<[RawElement]>>,
   current: Vec<RawElement>,
-  len:     usize,
+  len:     u32,
 }
 
 impl ElementBuilder {
@@ -135,18 +138,22 @@ impl ElementBuilder {
     }
   }
 
-  fn len(&self) -> usize {
-    self.len
+  const fn next_id(&self) -> Result<u32, InputError> {
+    if self.len == COMPACT_NONE {
+      Err(InputError::TooManyElements)
+    } else {
+      Ok(self.len)
+    }
   }
 
   fn push(&mut self, element: RawElement) {
     if self.current.len() == CHUNK_LEN {
-      let full =
-        core::mem::replace(&mut self.current, Vec::with_capacity(CHUNK_LEN));
+      let full = mem::replace(&mut self.current, Vec::with_capacity(CHUNK_LEN));
       self.chunks.push(full.into_boxed_slice());
     }
     self.current.push(element);
     self.len += 1;
+    debug_assert!(self.len <= COMPACT_NONE);
   }
 
   fn get(&self, index: usize) -> &RawElement {
@@ -173,7 +180,7 @@ impl ElementBuilder {
     }
     ElementStore {
       chunks: self.chunks.into_boxed_slice(),
-      len:    self.len,
+      len:    self.len as usize,
     }
   }
 }
@@ -217,7 +224,7 @@ impl<'src> Document<'src> {
 
   /// Returns the root syntax node.
   #[must_use]
-  pub fn root(&self) -> Node<'_, 'src> {
+  pub const fn root(&self) -> Node<'_, 'src> {
     Node {
       document: self,
       id:       ElementId::new(0),
@@ -237,7 +244,7 @@ impl<'src> Document<'src> {
 
   /// Returns the number of nodes and tokens in the document.
   #[must_use]
-  pub fn element_count(&self) -> usize {
+  pub const fn element_count(&self) -> usize {
     self.elements.len
   }
 
@@ -256,7 +263,8 @@ impl<'src> Document<'src> {
       .all(|diagnostic| diagnostic.severity() != Severity::Error)
   }
 
-  pub(crate) fn raw(&self, id: ElementId) -> &RawElement {
+  #[expect(clippy::expect_used, reason = "Only this document supplies the ID.")]
+  fn raw(&self, id: ElementId) -> &RawElement {
     self
       .elements
       .get(id.0 as usize)
@@ -515,7 +523,7 @@ enum EventTag {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Event {
+pub struct Event {
   tag:  EventTag,
   kind: SyntaxKind,
   data: [u8; 8],
@@ -532,7 +540,7 @@ impl Event {
     }
   }
 
-  pub(crate) fn token(token: crate::Token) -> Self {
+  pub(crate) const fn token(token: Token) -> Self {
     Self {
       tag:  EventTag::Token,
       kind: token.kind(),
@@ -571,28 +579,27 @@ impl Event {
     if self.tag != EventTag::Start {
       return None;
     }
-    let value =
-      u32::from_le_bytes(self.data[..4].try_into().expect("four-byte slice"));
+    let [a, b, c, d, ..] = self.data;
+    let value = u32::from_le_bytes([a, b, c, d]);
     (value != u32::MAX).then_some(value as usize)
   }
 
+  #[expect(
+    clippy::expect_used,
+    reason = "A forward link must fit in the compact event representation."
+  )]
   pub(crate) fn set_forward_parent(&mut self, distance: usize) {
     assert!(
       self.tag == EventTag::Start,
       "marker did not point to a start event"
     );
-    let distance = u32::try_from(distance)
-      .expect("event distance fits compact source offsets");
+    let distance =
+      u32::try_from(distance).expect("forward parent distance fits in a u32");
     self.data[..4].copy_from_slice(&distance.to_le_bytes());
-  }
-
-  fn token_value(self) -> Option<crate::Token> {
-    (self.tag == EventTag::Token)
-      .then(|| crate::Token::new(self.kind, decode_range(self.data)))
   }
 }
 
-pub(crate) struct EventBuffer {
+pub struct EventBuffer {
   chunks:  Vec<Option<Box<[Event]>>>,
   current: Vec<Event>,
   len:     usize,
@@ -613,14 +620,14 @@ impl EventBuffer {
 
   pub(crate) fn push(&mut self, event: Event) {
     if self.current.len() == CHUNK_LEN {
-      let full =
-        core::mem::replace(&mut self.current, Vec::with_capacity(CHUNK_LEN));
+      let full = mem::replace(&mut self.current, Vec::with_capacity(CHUNK_LEN));
       self.chunks.push(Some(full.into_boxed_slice()));
     }
     self.current.push(event);
     self.len += 1;
   }
 
+  #[expect(clippy::expect_used, reason = "The caller uses only live chunks.")]
   pub(crate) fn get_mut(&mut self, index: usize) -> &mut Event {
     let chunk = index >> CHUNK_SHIFT;
     if chunk < self.chunks.len() {
@@ -634,11 +641,12 @@ impl EventBuffer {
 
   fn seal(&mut self) {
     if !self.current.is_empty() {
-      let current = core::mem::take(&mut self.current);
+      let current = mem::take(&mut self.current);
       self.chunks.push(Some(current.into_boxed_slice()));
     }
   }
 
+  #[expect(clippy::expect_used, reason = "The caller uses only live chunks.")]
   fn get(&self, index: usize) -> Event {
     self.chunks[index >> CHUNK_SHIFT]
       .as_ref()
@@ -658,9 +666,13 @@ struct Frame {
   last_child: u32,
 }
 
-pub(crate) fn build_tree(
+#[expect(
+  clippy::expect_used,
+  reason = "Each finish event has a matching start event."
+)]
+pub fn build_tree(
   events: &mut EventBuffer,
-) -> Result<ElementStore, crate::InputError> {
+) -> Result<ElementStore, InputError> {
   events.seal();
   let mut elements = ElementBuilder::new();
   let mut stack: Vec<Frame> = Vec::with_capacity(32);
@@ -672,7 +684,6 @@ pub(crate) fn build_tree(
     match event.tag {
       EventTag::Start if event.start_kind().is_none() => {},
       EventTag::Start => {
-        kinds.clear();
         let mut cursor = index;
         loop {
           let event = events.get_mut(cursor);
@@ -687,16 +698,14 @@ pub(crate) fn build_tree(
           };
           cursor += distance;
         }
-        for kind in kinds.drain(..).rev() {
+        for &kind in kinds.iter().rev() {
           start_element(&mut elements, &mut stack, kind, last_end)?;
         }
+        kinds.clear();
       },
       EventTag::Token => {
-        let token = event.token_value().expect("tag checked");
-        if elements.len() == COMPACT_NONE as usize {
-          return Err(crate::InputError::TooManyElements);
-        }
-        let id = elements.len() as u32;
+        let token = Token::new(event.kind, decode_range(event.data));
+        let id = elements.next_id()?;
         let parent = stack.last().map_or(NONE, |frame| frame.element);
         elements.push(RawElement::new(token.kind(), token.range(), parent));
         link_child(&mut elements, &mut stack, id);
@@ -721,11 +730,8 @@ fn start_element(
   stack: &mut Vec<Frame>,
   kind: SyntaxKind,
   position: TextSize,
-) -> Result<(), crate::InputError> {
-  if elements.len() == COMPACT_NONE as usize {
-    return Err(crate::InputError::TooManyElements);
-  }
-  let id = elements.len() as u32;
+) -> Result<(), InputError> {
+  let id = elements.next_id()?;
   let parent = stack.last().map_or(NONE, |frame| frame.element);
   elements.push(RawElement::new(
     kind,

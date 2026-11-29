@@ -2,6 +2,7 @@
 
 use std::{
   env,
+  ffi::OsStr,
   fs,
   path::PathBuf,
 };
@@ -13,6 +14,10 @@ use nixon::{
   parse_with_options,
 };
 
+#[expect(
+  clippy::expect_used,
+  reason = "The test needs a local checkout of the Nix fixtures."
+)]
 fn language_tests() -> PathBuf {
   env::var_os("NIXON_NIX_LANGUAGE_TESTS")
     .map(PathBuf::from)
@@ -21,6 +26,10 @@ fn language_tests() -> PathBuf {
     )
 }
 
+#[expect(
+  clippy::expect_used,
+  reason = "The test needs a local checkout of the rnix fixtures."
+)]
 fn rnix_tests() -> PathBuf {
   env::var_os("NIXON_RNIX_TESTS").map(PathBuf::from).expect(
     "set NIXON_RNIX_TESTS to rnix-parser's test_data/parser/success directory",
@@ -29,6 +38,10 @@ fn rnix_tests() -> PathBuf {
 
 #[test]
 #[ignore = "requires a pinned external Nix source checkout"]
+#[expect(
+  clippy::expect_used,
+  reason = "Fail the test if it cannot load or parse a fixture."
+)]
 fn accepts_upstream_parse_okay_fixtures() {
   let directory = language_tests();
   let mut failures = Vec::new();
@@ -36,11 +49,11 @@ fn accepts_upstream_parse_okay_fixtures() {
     fs::read_dir(&directory).expect("read Nix language test directory")
   {
     let path = entry.expect("read directory entry").path();
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
       continue;
     };
     if !name.starts_with("parse-okay-")
-      || path.extension().and_then(|ext| ext.to_str()) != Some("nix")
+      || path.extension().and_then(OsStr::to_str) != Some("nix")
     {
       continue;
     }
@@ -56,6 +69,10 @@ fn accepts_upstream_parse_okay_fixtures() {
 
 #[test]
 #[ignore = "requires a pinned external Nix source checkout"]
+#[expect(
+  clippy::expect_used,
+  reason = "Fail the test if it cannot load or parse a fixture."
+)]
 fn rejects_upstream_parse_fail_fixtures() {
   let directory = language_tests();
   let mut failures = Vec::new();
@@ -63,11 +80,11 @@ fn rejects_upstream_parse_fail_fixtures() {
     fs::read_dir(&directory).expect("read Nix language test directory")
   {
     let path = entry.expect("read directory entry").path();
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
       continue;
     };
     if !name.starts_with("parse-fail-")
-      || path.extension().and_then(|ext| ext.to_str()) != Some("nix")
+      || path.extension().and_then(OsStr::to_str) != Some("nix")
     {
       continue;
     }
@@ -86,6 +103,10 @@ fn rejects_upstream_parse_fail_fixtures() {
 
 #[test]
 #[ignore = "requires a separately pinned rnix source checkout"]
+#[expect(
+  clippy::expect_used,
+  reason = "Fail the test if it cannot load or parse a fixture."
+)]
 fn accepts_rnix_success_corpus() {
   let directory = rnix_tests();
   let options = ParseOptions {
@@ -99,10 +120,10 @@ fn accepts_rnix_success_corpus() {
     fs::read_dir(&directory).expect("read rnix parser test directory")
   {
     let path = entry.expect("read directory entry").path();
-    if path.extension().and_then(|ext| ext.to_str()) != Some("nix") {
+    if path.extension().and_then(OsStr::to_str) != Some("nix") {
       continue;
     }
-    let name = path.file_name().and_then(|name| name.to_str());
+    let name = path.file_name().and_then(OsStr::to_str);
     if matches!(
       name,
       Some(

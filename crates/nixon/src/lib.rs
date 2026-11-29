@@ -1,5 +1,7 @@
 //! A small, lossless parser for the Nix language.
 
+#![forbid(unsafe_code)]
+
 pub mod ast;
 mod diagnostic;
 mod kind;

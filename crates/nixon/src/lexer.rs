@@ -79,7 +79,7 @@ impl<'src> Tokenizer<'src> {
     }
   }
 
-  fn bytes(&self) -> &[u8] {
+  const fn bytes(&self) -> &[u8] {
     self.source.as_bytes()
   }
 
@@ -87,7 +87,11 @@ impl<'src> Tokenizer<'src> {
     self.bytes()[self.position..].starts_with(needle)
   }
 
-  fn make_token(&self, kind: SyntaxKind, start: usize) -> Token {
+  #[expect(
+    clippy::cast_possible_truncation,
+    reason = "Each caller checks that token offsets fit in TextSize."
+  )]
+  const fn make_token(&self, kind: SyntaxKind, start: usize) -> Token {
     Token {
       kind,
       range: TextRange::new(
@@ -267,7 +271,6 @@ impl<'src> Tokenizer<'src> {
       b'/' => SyntaxKind::Slash,
       b'!' => SyntaxKind::Bang,
       b'?' => SyntaxKind::Question,
-      b'\0' => SyntaxKind::Error,
       b'\'' if self.starts_with(b"''") => {
         self.position += 1;
         self.modes.push(Mode::IndentedString);
@@ -485,7 +488,7 @@ const MULTI_CHAR_TOKENS: &[(&[u8], SyntaxKind)] = &[
   (b"|>", SyntaxKind::PipeInto),
 ];
 
-fn keyword(text: &[u8]) -> SyntaxKind {
+const fn keyword(text: &[u8]) -> SyntaxKind {
   match text {
     b"if" => SyntaxKind::IfKeyword,
     b"then" => SyntaxKind::ThenKeyword,
@@ -501,15 +504,15 @@ fn keyword(text: &[u8]) -> SyntaxKind {
   }
 }
 
-fn is_identifier_start(byte: u8) -> bool {
+const fn is_identifier_start(byte: u8) -> bool {
   byte.is_ascii_alphabetic() || byte == b'_'
 }
 
-fn is_identifier_continue(byte: u8) -> bool {
+const fn is_identifier_continue(byte: u8) -> bool {
   byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'\'' | b'-')
 }
 
-fn is_path_char(byte: u8) -> bool {
+const fn is_path_char(byte: u8) -> bool {
   byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+')
 }
 

@@ -99,6 +99,7 @@ pub struct NixonDocument {
 /// `document` must be valid for writes. When `source_len` is nonzero, `source`
 /// must be valid for reads of that many bytes. The input memory must not change
 /// during this call.
+#[expect(unsafe_code, reason = "The C ABI uses raw pointers.")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nixon_parse(
   source: *const u8,
@@ -136,10 +137,16 @@ struct Parsed(NixonDocument);
 impl Parsed {
   fn new(source: &[u8]) -> Result<Self, u8> {
     let document = parse_bytes(source).map_err(input_error_status)?;
+    #[expect(
+      clippy::cast_possible_truncation,
+      reason = "The tree builder limits the element count to 24 bits."
+    )]
+    let count = document.element_count() as u32;
     let mut elements = Vec::with_capacity(document.element_count());
-    for index in 0..document.element_count() {
+    for id in 0..count {
+      #[expect(clippy::expect_used, reason = "Element IDs are contiguous.")]
       let element = document
-        .element(ElementId::new(index as u32))
+        .element(ElementId::new(id))
         .expect("element count bounds were checked");
       let range = element.range();
       elements.push(NixonElement {
@@ -153,9 +160,8 @@ impl Parsed {
         next_sibling: NIXON_ELEMENT_NONE,
       });
     }
-    for index in 0..document.element_count() {
-      let Some(Element::Node(node)) =
-        document.element(ElementId::new(index as u32))
+    for id in 0..count {
+      let Some(Element::Node(node)) = document.element(ElementId::new(id))
       else {
         continue;
       };
@@ -163,7 +169,7 @@ impl Parsed {
       for child in node.children() {
         let child = child.id().get();
         if previous == NIXON_ELEMENT_NONE {
-          elements[index].first_child = child;
+          elements[id as usize].first_child = child;
         } else {
           elements[previous as usize].next_sibling = child;
         }
@@ -192,7 +198,7 @@ impl Parsed {
   }
 }
 
-fn input_error_status(error: InputError) -> u8 {
+const fn input_error_status(error: InputError) -> u8 {
   match error {
     InputError::InvalidUtf8 { .. } => NIXON_STATUS_INVALID_UTF8,
     InputError::TooLarge => NIXON_STATUS_TOO_LARGE,
@@ -201,7 +207,7 @@ fn input_error_status(error: InputError) -> u8 {
   }
 }
 
-fn diagnostic_kind(kind: DiagnosticKind) -> u8 {
+const fn diagnostic_kind(kind: DiagnosticKind) -> u8 {
   match kind {
     DiagnosticKind::UnexpectedToken => 0,
     DiagnosticKind::UnexpectedEof => 1,
@@ -229,6 +235,7 @@ fn diagnostic_kind(kind: DiagnosticKind) -> u8 {
 ///
 /// `document` must be null or a live handle returned by [`nixon_parse`] that
 /// has not already been freed.
+#[expect(unsafe_code, reason = "The C entry point frees a caller handle.")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nixon_document_free(document: *mut NixonDocument) {
   if !document.is_null() {
@@ -242,6 +249,7 @@ pub unsafe extern "C" fn nixon_document_free(document: *mut NixonDocument) {
 /// # Safety
 ///
 /// `document` must point to a live [`NixonDocument`].
+#[expect(unsafe_code, reason = "The C ABI uses raw pointers.")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nixon_document_is_valid(
   document: *const NixonDocument,
@@ -258,6 +266,7 @@ pub unsafe extern "C" fn nixon_document_is_valid(
 /// # Safety
 ///
 /// `document` must point to a live [`NixonDocument`].
+#[expect(unsafe_code, reason = "The C ABI uses raw pointers.")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nixon_document_element_count(
   document: *const NixonDocument,
@@ -275,6 +284,7 @@ pub unsafe extern "C" fn nixon_document_element_count(
 ///
 /// `document` must point to a live [`NixonDocument`], and `element` must be
 /// valid for writes.
+#[expect(unsafe_code, reason = "The C ABI uses raw pointers.")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nixon_document_element(
   document: *const NixonDocument,
@@ -298,6 +308,7 @@ pub unsafe extern "C" fn nixon_document_element(
 /// # Safety
 ///
 /// `document` must point to a live [`NixonDocument`].
+#[expect(unsafe_code, reason = "The C ABI uses raw pointers.")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nixon_document_diagnostic_count(
   document: *const NixonDocument,
@@ -317,6 +328,7 @@ pub unsafe extern "C" fn nixon_document_diagnostic_count(
 ///
 /// `document` must point to a live [`NixonDocument`], and `diagnostic` must be
 /// valid for writes.
+#[expect(unsafe_code, reason = "The C ABI uses raw pointers.")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nixon_document_diagnostic(
   document: *const NixonDocument,
@@ -342,12 +354,13 @@ pub unsafe extern "C" fn nixon_document_diagnostic(
         data: message.as_ptr(),
         len:  message.len(),
       },
-    })
+    });
   };
   1
 }
 
 #[cfg(test)]
+#[expect(unsafe_code, reason = "These tests call the C entry points.")]
 mod tests {
   use nixon::SyntaxKind;
 
@@ -359,7 +372,7 @@ mod tests {
     let mut document = ptr::null_mut();
     // SAFETY: source and the output pointer remain valid for the call.
     let status =
-      unsafe { nixon_parse(source.as_ptr(), source.len(), &mut document) };
+      unsafe { nixon_parse(source.as_ptr(), source.len(), &raw mut document) };
     assert_eq!(status, NIXON_STATUS_OK);
     assert!(!document.is_null());
 
@@ -373,8 +386,9 @@ mod tests {
       first_child:  0,
       next_sibling: 0,
     };
-    // SAFETY: document is live and root is writable.
-    assert_eq!(unsafe { nixon_document_element(document, 0, &mut root) }, 1);
+    // SAFETY: document is live. The output pointer points to writable memory.
+    let found = unsafe { nixon_document_element(document, 0, &raw mut root) };
+    assert_eq!(found, 1);
     assert!(count > 1);
     assert_eq!(root.kind, SyntaxKind::Root as u8);
     assert_eq!(root.parent, NIXON_ELEMENT_NONE);
@@ -390,11 +404,10 @@ mod tests {
         len:  0,
       },
     };
-    // SAFETY: document is live and diagnostic is writable.
-    assert_eq!(
-      unsafe { nixon_document_diagnostic(document, 0, &mut diagnostic) },
-      1
-    );
+    // SAFETY: document is live. The output pointer points to writable memory.
+    let found =
+      unsafe { nixon_document_diagnostic(document, 0, &raw mut diagnostic) };
+    assert_eq!(found, 1);
     // SAFETY: the returned message is borrowed from the still-live document.
     let message = unsafe {
       slice::from_raw_parts(diagnostic.message.data, diagnostic.message.len)
@@ -408,15 +421,12 @@ mod tests {
   #[test]
   fn rejects_invalid_boundary_arguments() {
     let mut document = ptr::null_mut();
-    // SAFETY: the output pointer is writable; the null source is rejected.
-    assert_eq!(
-      unsafe { nixon_parse(ptr::null(), 1, &mut document) },
-      NIXON_STATUS_INVALID_ARGUMENT
-    );
-    // SAFETY: the one-byte input and output pointer are valid.
-    assert_eq!(
-      unsafe { nixon_parse([0xFF].as_ptr(), 1, &mut document) },
-      NIXON_STATUS_INVALID_UTF8
-    );
+    // SAFETY: The output pointer points to writable memory.
+    // The function rejects a null source.
+    let status = unsafe { nixon_parse(ptr::null(), 1, &raw mut document) };
+    assert_eq!(status, NIXON_STATUS_INVALID_ARGUMENT);
+    // SAFETY: The input byte and the output pointer are valid for this call.
+    let status = unsafe { nixon_parse([0xFF].as_ptr(), 1, &raw mut document) };
+    assert_eq!(status, NIXON_STATUS_INVALID_UTF8);
   }
 }

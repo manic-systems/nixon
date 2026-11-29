@@ -4,7 +4,12 @@ use std::{
   env,
   error::Error,
   fmt::Write as _,
-  io::Write as _,
+  io::{
+    Write as _,
+    stderr,
+    stdout,
+  },
+  iter::repeat_n,
 };
 
 use nixon::{
@@ -31,14 +36,14 @@ fn main() -> Result<(), Box<dyn Error>> {
   };
   let document = parse_syntax(&source)?;
   for diagnostic in document.diagnostics() {
-    eprintln!("{:?}: {diagnostic}", diagnostic.range());
+    writeln!(stderr().lock(), "{:?}: {diagnostic}", diagnostic.range())?;
   }
   let output = if dump {
     dump_document(&document)
   } else {
     format_document(&document)
   };
-  std::io::stdout().lock().write_all(output.as_bytes())?;
+  stdout().lock().write_all(output.as_bytes())?;
   Ok(())
 }
 
@@ -48,8 +53,9 @@ fn dump_document(document: &Document<'_>) -> String {
   output
 }
 
+#[expect(clippy::expect_used, reason = "Writes to a String cannot fail.")]
 fn dump_element(element: Element<'_, '_>, depth: usize, output: &mut String) {
-  output.extend(std::iter::repeat_n(' ', depth * 2));
+  output.extend(repeat_n(' ', depth * 2));
   match element {
     Element::Node(node) => {
       writeln!(output, "{:?}", node.kind())
@@ -71,9 +77,13 @@ fn format_document(document: &Document<'_>) -> String {
   let mut line_start = true;
   let mut pending_space = false;
 
-  for index in 0..document.element_count() {
-    let Some(Element::Token(token)) =
-      document.element(ElementId::new(index as u32))
+  #[expect(
+    clippy::cast_possible_truncation,
+    reason = "The tree builder limits the element count to 24 bits."
+  )]
+  let count = document.element_count() as u32;
+  for index in 0..count {
+    let Some(Element::Token(token)) = document.element(ElementId::new(index))
     else {
       continue;
     };
@@ -154,7 +164,7 @@ fn write_prefix(
   space: bool,
 ) {
   if *line_start {
-    output.extend(std::iter::repeat_n(' ', depth * 2));
+    output.extend(repeat_n(' ', depth * 2));
     *line_start = false;
   } else if space && !output.ends_with(' ') {
     output.push(' ');
@@ -176,6 +186,10 @@ mod tests {
   use super::*;
 
   #[test]
+  #[expect(
+    clippy::expect_used,
+    reason = "The test fixture must fit in a syntax tree."
+  )]
   fn formats_nested_attribute_sets() {
     let document = parse_syntax(SAMPLE).expect("small source");
     assert_eq!(
@@ -186,6 +200,10 @@ mod tests {
   }
 
   #[test]
+  #[expect(
+    clippy::expect_used,
+    reason = "The test fixture must fit in a syntax tree."
+  )]
   fn dumps_nodes_and_lossless_trivia() {
     let document = parse_syntax("[ phlegm  ]").expect("small source");
     assert_eq!(

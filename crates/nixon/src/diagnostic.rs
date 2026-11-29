@@ -1,4 +1,7 @@
-use core::fmt;
+use core::{
+  error::Error,
+  fmt,
+};
 
 use crate::{
   SyntaxKind,
@@ -36,7 +39,7 @@ impl fmt::Display for InputError {
   }
 }
 
-impl std::error::Error for InputError {}
+impl Error for InputError {}
 
 /// The severity of a parse diagnostic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

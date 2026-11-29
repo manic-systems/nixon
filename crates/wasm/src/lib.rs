@@ -1,5 +1,7 @@
 //! WebAssembly bindings for Nixon's indexed syntax tree.
 
+#![forbid(unsafe_code)]
+
 use nixon::{
   Diagnostic,
   Element,
@@ -74,10 +76,16 @@ fn parse_owned(
 ) -> Result<ParsedNix, JsError> {
   let document = parse_with_options(&source, options)
     .map_err(|error| JsError::new(&error.to_string()))?;
+  #[expect(
+    clippy::cast_possible_truncation,
+    reason = "The tree builder limits the element count to 24 bits."
+  )]
+  let count = document.element_count() as u32;
   let mut elements = Vec::with_capacity(document.element_count());
-  for index in 0..document.element_count() {
+  for id in 0..count {
+    #[expect(clippy::expect_used, reason = "Element IDs are contiguous.")]
     let element = document
-      .element(ElementId::new(index as u32))
+      .element(ElementId::new(id))
       .expect("element count bounds were checked");
     let range = element.range();
     elements.push(ElementRecord {
@@ -89,17 +97,15 @@ fn parse_owned(
       next_sibling: NONE,
     });
   }
-  for index in 0..document.element_count() {
-    let Some(Element::Node(node)) =
-      document.element(ElementId::new(index as u32))
-    else {
+  for id in 0..count {
+    let Some(Element::Node(node)) = document.element(ElementId::new(id)) else {
       continue;
     };
     let mut previous = NONE;
     for child in node.children() {
       let child = child.id().get();
       if previous == NONE {
-        elements[index].first_child = child;
+        elements[id as usize].first_child = child;
       } else {
         elements[previous as usize].next_sibling = child;
       }
@@ -121,24 +127,40 @@ fn parse_owned(
 impl ParsedNix {
   /// Returns the original UTF-8 source.
   #[wasm_bindgen(getter)]
+  #[must_use]
   pub fn source(&self) -> String {
     self.source.clone()
   }
 
   /// Returns whether parsing and validation found no errors.
   #[wasm_bindgen(js_name = isValid)]
+  #[must_use]
+  #[expect(
+    clippy::missing_const_for_fn,
+    reason = "wasm_bindgen does not export const functions."
+  )]
   pub fn is_valid(&self) -> bool {
     self.valid
   }
 
   /// Returns the number of indexed syntax elements.
   #[wasm_bindgen(js_name = elementCount)]
+  #[must_use]
+  #[expect(
+    clippy::cast_possible_truncation,
+    reason = "The tree builder limits the element count to 24 bits."
+  )]
   pub fn element_count(&self) -> u32 {
     self.elements.len() as u32
   }
 
   /// Returns the number of diagnostics.
   #[wasm_bindgen(js_name = diagnosticCount)]
+  #[must_use]
+  #[expect(
+    clippy::cast_possible_truncation,
+    reason = "Wasm32 slice lengths fit in u32."
+  )]
   pub fn diagnostic_count(&self) -> u32 {
     self.diagnostics.len() as u32
   }
@@ -276,23 +298,20 @@ mod tests {
   use super::*;
 
   #[test]
-  fn builds_owned_indexed_tree() {
+  fn builds_owned_indexed_tree() -> Result<(), JsError> {
     let options = ParseOptions {
       validate_identifiers: false,
       ..ParseOptions::default()
     };
-    let parsed = parse_owned("{ x = [ 1 2 ]; }".to_owned(), options)
-      .expect("small source");
+    let parsed = parse_owned("{ x = [ 1 2 ]; }".to_owned(), options)?;
     assert!(parsed.is_valid());
     assert!(parsed.element_count() > 1);
-    assert_eq!(parsed.parent(0).expect("root exists"), None);
-    assert!(parsed.first_child(0).expect("root exists").is_some());
+    assert!(parsed.parent(0)?.is_none());
+    assert!(parsed.first_child(0)?.is_some());
     for id in 1..parsed.element_count() {
-      assert!(parsed.parent(id).expect("element exists").is_some());
-      assert!(
-        parsed.range_start(id).expect("element exists")
-          <= parsed.range_end(id).expect("element exists")
-      );
+      assert!(parsed.parent(id)?.is_some());
+      assert!(parsed.range_start(id)? <= parsed.range_end(id)?);
     }
+    Ok(())
   }
 }

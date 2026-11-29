@@ -21,17 +21,19 @@ use crate::{
     AttributeSet,
     BinaryOperation,
     Expression,
+    Formal,
     FormalSet,
     HasAttribute,
     Lambda,
     LegacyLet,
     LetIn,
+    Root,
     Select,
     StringPart,
   },
 };
 
-pub(crate) fn validate(
+pub fn validate(
   document: &Document<'_>,
   options: ParseOptions<'_>,
 ) -> Vec<Diagnostic> {
@@ -49,9 +51,13 @@ fn validate_tokens(
   options: ParseOptions<'_>,
   diagnostics: &mut Vec<Diagnostic>,
 ) {
-  for id in 0..document.element_count() {
-    let Some(Element::Token(token)) =
-      document.element(ElementId::new(id as u32))
+  #[expect(
+    clippy::cast_possible_truncation,
+    reason = "The tree builder limits the element count to 24 bits."
+  )]
+  let count = document.element_count() as u32;
+  for id in 0..count {
+    let Some(Element::Token(token)) = document.element(ElementId::new(id))
     else {
       continue;
     };
@@ -91,10 +97,18 @@ fn validate_tokens(
   }
 }
 
+#[expect(
+  clippy::expect_used,
+  reason = "The match checks the node kind before each cast."
+)]
 fn validate_nodes(document: &Document<'_>, diagnostics: &mut Vec<Diagnostic>) {
-  for id in 0..document.element_count() {
-    let Some(Element::Node(node)) = document.element(ElementId::new(id as u32))
-    else {
+  #[expect(
+    clippy::cast_possible_truncation,
+    reason = "The tree builder limits the element count to 24 bits."
+  )]
+  let count = document.element_count() as u32;
+  for id in 0..count {
+    let Some(Element::Node(node)) = document.element(ElementId::new(id)) else {
       continue;
     };
     match node.kind() {
@@ -123,14 +137,14 @@ fn validate_nodes(document: &Document<'_>, diagnostics: &mut Vec<Diagnostic>) {
           LetIn::cast(node).expect("kind checked").entries(),
           true,
           diagnostics,
-        )
+        );
       },
       SyntaxKind::LegacyLet => {
         validate_entries(
           LegacyLet::cast(node).expect("kind checked").entries(),
           false,
           diagnostics,
-        )
+        );
       },
       _ => {},
     }
@@ -166,7 +180,7 @@ fn validate_lambda(lambda: Lambda<'_, '_>, diagnostics: &mut Vec<Diagnostic>) {
   };
   if formals
     .formals()
-    .filter_map(|formal| formal.name())
+    .filter_map(Formal::name)
     .any(|name| name.text() == alias.text())
   {
     diagnostics.push(Diagnostic::validation(
@@ -333,10 +347,7 @@ impl<'src> PathTrie<'src> {
 }
 
 fn is_finite_float(text: &str) -> bool {
-  match text.parse::<f64>() {
-    Ok(value) => value.is_finite(),
-    Err(_) => false,
-  }
+  text.parse::<f64>().is_ok_and(f64::is_finite)
 }
 
 fn validate_identifiers(
@@ -344,8 +355,7 @@ fn validate_identifiers(
   options: ParseOptions<'_>,
   diagnostics: &mut Vec<Diagnostic>,
 ) {
-  let Some(expression) =
-    crate::ast::Root::cast(document.root()).and_then(|root| root.expression())
+  let Some(expression) = Root::cast(document.root()).and_then(Root::expression)
   else {
     return;
   };
@@ -446,11 +456,11 @@ fn validate_expression_inner<'doc, 'src: 'doc>(
       }
     },
     Expression::AttributeSet(set) => {
-      validate_attribute_set(set, scope, diagnostics)
+      validate_attribute_set(set, scope, diagnostics);
     },
     Expression::LetIn(let_in) => validate_let(let_in, scope, diagnostics),
     Expression::LegacyLet(legacy) => {
-      validate_legacy_let(legacy, scope, diagnostics)
+      validate_legacy_let(legacy, scope, diagnostics);
     },
     Expression::IfThenElse(conditional) => {
       for expression in [
@@ -488,7 +498,7 @@ fn validate_expression_inner<'doc, 'src: 'doc>(
     },
     Expression::Select(select) => validate_select(select, scope, diagnostics),
     Expression::HasAttribute(test) => {
-      validate_has_attribute(test, scope, diagnostics)
+      validate_has_attribute(test, scope, diagnostics);
     },
     Expression::Unary(operation) => {
       if let Some(operand) = operation.operand() {
@@ -589,13 +599,13 @@ fn validate_function<'doc, 'src: 'doc>(
     frame.extend(
       formals
         .formals()
-        .filter_map(|formal| formal.name())
+        .filter_map(Formal::name)
         .map(|name| Cow::Borrowed(name.text())),
     );
   }
   scope.frames.push(frame);
   if let Some(formals) = lambda.formal_set() {
-    for default in formals.formals().filter_map(|formal| formal.default()) {
+    for default in formals.formals().filter_map(Formal::default) {
       validate_expression(default, scope, diagnostics);
     }
   }
@@ -699,7 +709,7 @@ fn collect_entry_names<'doc, 'src: 'doc>(
       },
       AttributeEntry::Inherit(inherit) => {
         names
-          .extend(inherit.identifiers().map(|name| Cow::Borrowed(name.text())))
+          .extend(inherit.identifiers().map(|name| Cow::Borrowed(name.text())));
       },
     }
   }
@@ -852,6 +862,10 @@ mod tests {
     parse_with_options,
   };
 
+  #[expect(
+    clippy::expect_used,
+    reason = "The test fixture must fit in a syntax tree."
+  )]
   fn has(source: &str, kind: DiagnosticKind) -> bool {
     parse(source)
       .expect("small source")
@@ -879,6 +893,10 @@ mod tests {
   }
 
   #[test]
+  #[expect(
+    clippy::expect_used,
+    reason = "The test fixture must fit in a syntax tree."
+  )]
   fn honors_feature_and_uri_options() {
     assert!(has("x |> f", DiagnosticKind::ExperimentalFeatureDisabled));
     let options = ParseOptions {
@@ -895,6 +913,10 @@ mod tests {
   }
 
   #[test]
+  #[expect(
+    clippy::expect_used,
+    reason = "The test fixtures must fit in a syntax tree."
+  )]
   fn resolves_static_scopes() {
     assert!(has("missing", DiagnosticKind::UndefinedVariable));
     assert!(

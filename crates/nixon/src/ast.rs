@@ -466,7 +466,7 @@ pub enum UnaryOperator {
   Negate,
 }
 
-impl<'doc, 'src> BinaryOperation<'doc, 'src> {
+impl BinaryOperation<'_, '_> {
   /// Returns the binary operator.
   #[must_use]
   pub fn operator(self) -> Option<BinaryOperator> {
@@ -519,7 +519,7 @@ pub enum BinaryOperator {
 }
 
 impl BinaryOperator {
-  fn from_kind(kind: SyntaxKind) -> Option<Self> {
+  const fn from_kind(kind: SyntaxKind) -> Option<Self> {
     Some(match kind {
       SyntaxKind::Equal => Self::Equal,
       SyntaxKind::NotEqual => Self::NotEqual,
@@ -607,6 +607,14 @@ mod tests {
   use crate::parse;
 
   #[test]
+  #[expect(
+    clippy::expect_used,
+    reason = "The test needs each node in the fixture."
+  )]
+  #[expect(
+    clippy::panic,
+    reason = "Report an incorrect expression kind before traversal."
+  )]
   fn traverses_typed_expression() {
     let document = parse("{ x, ... }: [ x 2 ]").expect("small source");
     let root = Root::cast(document.root()).expect("root node");

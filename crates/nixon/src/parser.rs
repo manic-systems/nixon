@@ -9,11 +9,13 @@ use crate::{
   TextSize,
   Token,
   Tokenizer,
+  tokenize,
   tree::{
     Event,
     EventBuffer,
     build_tree,
   },
+  validation::validate,
 };
 
 /// Controls syntax features and validation performed during parsing.
@@ -89,7 +91,7 @@ pub fn parse_with_options<'src>(
   options: ParseOptions<'_>,
 ) -> Result<Document<'src>, InputError> {
   let mut document = parse_syntax(source)?;
-  let diagnostics = crate::validation::validate(&document, options);
+  let diagnostics = validate(&document, options);
   document.push_diagnostics(diagnostics);
   Ok(document)
 }
@@ -126,7 +128,7 @@ struct CompletedMarker(usize);
 
 impl<'src> Parser<'src> {
   fn new(source: &'src str) -> Self {
-    let mut tokenizer = crate::tokenize(source);
+    let mut tokenizer = tokenize(source);
     let mut trivia = Vec::new();
     let current = next_significant(&mut tokenizer, &mut trivia);
     Self {
@@ -142,10 +144,10 @@ impl<'src> Parser<'src> {
 
   fn parse(mut self) -> Result<Document<'src>, InputError> {
     let root = self.start();
-    if !self.at(SyntaxKind::Eof) {
-      self.parse_expression();
-    } else {
+    if self.at(SyntaxKind::Eof) {
       self.error_expected(None);
+    } else {
+      self.parse_expression();
     }
     while !self.at(SyntaxKind::Eof) {
       self.error_and_bump(DiagnosticKind::TrailingInput);
@@ -549,8 +551,11 @@ impl<'src> Parser<'src> {
       (SyntaxKind::Identifier, SyntaxKind::Comma | SyntaxKind::Question, _) => {
         true
       },
-      (SyntaxKind::Identifier, SyntaxKind::RightBrace, after)
-      | (SyntaxKind::Ellipsis, SyntaxKind::RightBrace, after)
+      (
+        SyntaxKind::Identifier | SyntaxKind::Ellipsis,
+        SyntaxKind::RightBrace,
+        after,
+      )
       | (SyntaxKind::RightBrace, after, _) => {
         matches!(after, SyntaxKind::Colon | SyntaxKind::At)
       },
@@ -566,7 +571,7 @@ impl<'src> Parser<'src> {
     from_fn(|| tokenizer.next_compact())
       .filter(|token| !token.kind().is_trivia())
       .nth(index - 1)
-      .map_or(SyntaxKind::Eof, |token| token.kind())
+      .map_or(SyntaxKind::Eof, Token::kind)
   }
 
   fn start(&mut self) -> Marker {
@@ -648,7 +653,7 @@ impl<'src> Parser<'src> {
     self.bump();
   }
 
-  fn enter_nesting(&mut self) -> bool {
+  const fn enter_nesting(&mut self) -> bool {
     if self.depth == crate::MAX_NESTING_DEPTH {
       return false;
     }
@@ -679,7 +684,7 @@ fn next_significant(
   }
 }
 
-fn infix_binding(kind: SyntaxKind) -> Option<(u8, u8)> {
+const fn infix_binding(kind: SyntaxKind) -> Option<(u8, u8)> {
   Some(match kind {
     SyntaxKind::Implication => (1, 1),
     SyntaxKind::Or => (2, 3),
@@ -697,7 +702,7 @@ fn infix_binding(kind: SyntaxKind) -> Option<(u8, u8)> {
   })
 }
 
-fn starts_primary(kind: SyntaxKind) -> bool {
+const fn starts_primary(kind: SyntaxKind) -> bool {
   matches!(
     kind,
     SyntaxKind::Identifier
@@ -717,7 +722,7 @@ fn starts_primary(kind: SyntaxKind) -> bool {
   )
 }
 
-fn starts_attribute(kind: SyntaxKind) -> bool {
+const fn starts_attribute(kind: SyntaxKind) -> bool {
   matches!(
     kind,
     SyntaxKind::Identifier
@@ -729,6 +734,7 @@ fn starts_attribute(kind: SyntaxKind) -> bool {
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "A rejected fixture must fail the test")]
 mod tests {
   use super::*;
   use crate::Element;
@@ -796,7 +802,7 @@ mod tests {
     let document = parse(source).expect("small UTF-8 fixture");
     assert!(!document.is_valid());
     assert_eq!(document.root().text(), source);
-    assert!(!document.diagnostics().is_empty());
+    assert_ne!(document.diagnostics(), []);
   }
 
   #[test]

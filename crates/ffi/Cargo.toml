@@ -14,13 +14,5 @@ crate-type = [ "cdylib", "staticlib", "rlib" ]
 [dependencies]
 nixon.workspace = true
 
-[lints.rust]
-missing_docs           = "warn"
-unsafe_op_in_unsafe_fn = "deny"
-
-[lints.clippy]
-complexity  = "warn"
-correctness = "deny"
-perf        = "warn"
-style       = "warn"
-suspicious  = "warn"
+[lints]
+workspace = true
