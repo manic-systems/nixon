@@ -1,6 +1,8 @@
-use std::{
+use alloc::{
   borrow::Cow,
-  collections::HashMap,
+  collections::BTreeMap,
+  string::String,
+  vec::Vec,
 };
 
 use crate::{
@@ -323,7 +325,7 @@ fn static_string(text: &str) -> Option<Cow<'_, str>> {
 #[derive(Default)]
 struct PathTrie<'src> {
   terminal: bool,
-  children: HashMap<Cow<'src, str>, Self>,
+  children: BTreeMap<Cow<'src, str>, Self>,
 }
 
 impl<'src> PathTrie<'src> {

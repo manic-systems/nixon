@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use core::iter::from_fn;
 
 use crate::{
@@ -736,6 +737,8 @@ const fn starts_attribute(kind: SyntaxKind) -> bool {
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "A rejected fixture must fail the test")]
 mod tests {
+  use alloc::format;
+
   use super::*;
   use crate::Element;
 

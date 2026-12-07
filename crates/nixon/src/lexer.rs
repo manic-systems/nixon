@@ -1,3 +1,8 @@
+use alloc::{
+  vec,
+  vec::Vec,
+};
+
 use crate::{
   SyntaxKind,
   TextRange,
@@ -612,6 +617,8 @@ fn scan_uri(bytes: &[u8], start: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+  use alloc::string::String;
+
   use super::*;
 
   fn kinds(source: &str) -> Vec<SyntaxKind> {
