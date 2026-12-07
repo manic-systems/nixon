@@ -4,14 +4,14 @@ exclude  = [ "benchmarks", "fuzz" ]
 resolver = "3"
 
 [workspace.package]
-version      = "0.1.0"
+version      = "0.2.0"
 edition      = "2024"
 rust-version = "1.97.0"
 license      = "EUPL-1.2"
 repository   = "https://github.com/manic-systems/nixon"
 
 [workspace.dependencies]
-nixon        = { path = "crates/nixon" }
+nixon        = { path = "crates/nixon", version = "0.2.0" }
 wasm-bindgen = "=0.2.130"
 
 # See:
