@@ -50,7 +50,7 @@ pub use validation::BASE_GLOBALS;
 /// The budget is consumed by expressions nested inside other expressions:
 /// parentheses, list items, attribute values, interpolations, operator
 /// operands, and the non-tail parts of compound expressions (an `assert`
-/// condition, a `with` scope, `let` bindings, formal defaults, and an `if`
+/// condition, a `with` scope, `let` bindings, parameter defaults, and an `if`
 /// condition and `then` branch).
 ///
 /// Tail positions do not consume it: the body of a function, `assert`,

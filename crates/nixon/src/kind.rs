@@ -156,10 +156,10 @@ pub enum SyntaxKind {
   With,
   /// A function expression.
   Lambda,
-  /// A destructured function parameter set.
-  FormalSet,
-  /// A formal function parameter.
-  Formal,
+  /// An attribute set pattern in a function declaration.
+  ParameterPattern,
+  /// A named parameter in a function pattern.
+  Parameter,
   /// A function application.
   Apply,
   /// An attribute selection.

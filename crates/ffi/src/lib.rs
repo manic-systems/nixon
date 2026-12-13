@@ -213,7 +213,7 @@ fn diagnostic_kind(kind: DiagnosticKind) -> u8 {
     DiagnosticKind::IntegerOverflow => 7,
     DiagnosticKind::FloatOutOfRange => 8,
     DiagnosticKind::TrailingSlashPath => 9,
-    DiagnosticKind::DuplicateFormal => 10,
+    DiagnosticKind::DuplicateParameter => 10,
     DiagnosticKind::DuplicateAttribute => 11,
     DiagnosticKind::ConflictingAttribute => 12,
     DiagnosticKind::DynamicAttributeInLet => 13,

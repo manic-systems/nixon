@@ -55,8 +55,8 @@ ast_node!(IfThenElse, IfThenElse);
 ast_node!(Assert, Assert);
 ast_node!(With, With);
 ast_node!(Lambda, Lambda);
-ast_node!(FormalSet, FormalSet);
-ast_node!(Formal, Formal);
+ast_node!(ParameterPattern, ParameterPattern);
+ast_node!(Parameter, Parameter);
 ast_node!(Apply, Apply);
 ast_node!(Select, Select);
 ast_node!(HasAttribute, HasAttribute);
@@ -650,10 +650,10 @@ fn unescape_string(text: &str) -> Cow<'_, str> {
   Cow::Owned(result)
 }
 
-impl<'doc, 'src> FormalSet<'doc, 'src> {
-  /// Iterates over named formal arguments.
-  pub fn formals(self) -> impl Iterator<Item = Formal<'doc, 'src>> {
-    self.0.child_nodes().filter_map(Formal::cast)
+impl<'doc, 'src> ParameterPattern<'doc, 'src> {
+  /// Iterates over named parameters.
+  pub fn parameters(self) -> impl Iterator<Item = Parameter<'doc, 'src>> {
+    self.0.child_nodes().filter_map(Parameter::cast)
   }
 
   /// Returns whether the set accepts extra arguments.
@@ -663,8 +663,8 @@ impl<'doc, 'src> FormalSet<'doc, 'src> {
   }
 }
 
-impl<'doc, 'src> Formal<'doc, 'src> {
-  /// Returns the formal name.
+impl<'doc, 'src> Parameter<'doc, 'src> {
+  /// Returns the parameter name.
   #[must_use]
   pub fn name(self) -> Option<TokenNode<'doc, 'src>> {
     self.0.token(SyntaxKind::Identifier)
@@ -678,10 +678,13 @@ impl<'doc, 'src> Formal<'doc, 'src> {
 }
 
 impl<'doc, 'src> Lambda<'doc, 'src> {
-  /// Returns the destructured formal set, if any.
+  /// Returns the parameter pattern, if any.
   #[must_use]
-  pub fn formal_set(self) -> Option<FormalSet<'doc, 'src>> {
-    self.0.child(SyntaxKind::FormalSet).map(FormalSet)
+  pub fn parameter_pattern(self) -> Option<ParameterPattern<'doc, 'src>> {
+    self
+      .0
+      .child(SyntaxKind::ParameterPattern)
+      .map(ParameterPattern)
   }
 
   /// Returns the function body.
@@ -690,26 +693,26 @@ impl<'doc, 'src> Lambda<'doc, 'src> {
     expression_children(self.0).last()
   }
 
-  /// Returns the first simple argument or set-alias identifier.
+  /// Returns the simple parameter or the alias of a pattern.
   #[must_use]
-  pub fn argument(self) -> Option<TokenNode<'doc, 'src>> {
+  pub fn parameter(self) -> Option<TokenNode<'doc, 'src>> {
     self.0.token(SyntaxKind::Identifier)
   }
 
-  /// Returns the argument of a simple `x: body` function.
+  /// Returns the parameter of a simple `x: body` function.
   #[must_use]
-  pub fn simple_argument(self) -> Option<TokenNode<'doc, 'src>> {
-    if self.at_token().is_some() || self.formal_set().is_some() {
+  pub fn simple_parameter(self) -> Option<TokenNode<'doc, 'src>> {
+    if self.at_token().is_some() || self.parameter_pattern().is_some() {
       return None;
     }
-    self.argument()
+    self.parameter()
   }
 
   /// Returns the alias in `x @ { ... }: body` or `{ ... } @ x: body`.
   #[must_use]
   pub fn alias(self) -> Option<TokenNode<'doc, 'src>> {
     self.at_token()?;
-    self.argument()
+    self.parameter()
   }
 
   /// Returns the `@` token, if present.
@@ -972,13 +975,13 @@ mod tests {
     else {
       panic!("expected lambda")
     };
-    let formals = lambda.formal_set().expect("formal set");
-    assert!(formals.has_ellipsis());
+    let pattern = lambda.parameter_pattern().expect("parameter pattern");
+    assert!(pattern.has_ellipsis());
     assert_eq!(
-      formals
-        .formals()
+      pattern
+        .parameters()
         .next()
-        .and_then(Formal::name)
+        .and_then(Parameter::name)
         .map(TokenNode::text),
       Some("x")
     );

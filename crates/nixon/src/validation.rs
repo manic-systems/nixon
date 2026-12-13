@@ -23,11 +23,11 @@ use crate::{
     AttributeSet,
     BinaryOperation,
     Expression,
-    FormalSet,
     HasAttribute,
     Lambda,
     LegacyLet,
     LetIn,
+    ParameterPattern,
     Select,
     StringPart,
   },
@@ -100,9 +100,9 @@ fn validate_nodes(document: &Document<'_>, diagnostics: &mut Vec<Diagnostic>) {
       continue;
     };
     match node.kind() {
-      SyntaxKind::FormalSet => {
-        validate_formals(
-          FormalSet::cast(node).expect("kind checked"),
+      SyntaxKind::ParameterPattern => {
+        validate_parameters(
+          ParameterPattern::cast(node).expect("kind checked"),
           diagnostics,
         );
       },
@@ -151,18 +151,18 @@ fn is_binding_value(node: Node<'_, '_>) -> bool {
   false
 }
 
-fn validate_formals(
-  formals: FormalSet<'_, '_>,
+fn validate_parameters(
+  pattern: ParameterPattern<'_, '_>,
   diagnostics: &mut Vec<Diagnostic>,
 ) {
   let mut names = Vec::new();
-  for formal in formals.formals() {
-    let Some(name) = formal.name() else {
+  for parameter in pattern.parameters() {
+    let Some(name) = parameter.name() else {
       continue;
     };
     if names.contains(&name.text()) {
       diagnostics.push(Diagnostic::validation(
-        DiagnosticKind::DuplicateFormal,
+        DiagnosticKind::DuplicateParameter,
         Severity::Error,
         name.range(),
         name.kind(),
@@ -174,17 +174,18 @@ fn validate_formals(
 }
 
 fn validate_lambda(lambda: Lambda<'_, '_>, diagnostics: &mut Vec<Diagnostic>) {
-  let (Some(alias), Some(formals)) = (lambda.argument(), lambda.formal_set())
+  let (Some(alias), Some(pattern)) =
+    (lambda.parameter(), lambda.parameter_pattern())
   else {
     return;
   };
-  if formals
-    .formals()
-    .filter_map(|formal| formal.name())
+  if pattern
+    .parameters()
+    .filter_map(|parameter| parameter.name())
     .any(|name| name.text() == alias.text())
   {
     diagnostics.push(Diagnostic::validation(
-      DiagnosticKind::DuplicateFormal,
+      DiagnosticKind::DuplicateParameter,
       Severity::Error,
       alias.range(),
       alias.kind(),
@@ -650,27 +651,30 @@ fn validate_attribute_path<'doc, 'src: 'doc>(
   }
 }
 
-/// Pushes a function's argument scope and validates its formal defaults.
+/// Pushes a function's argument scope and validates its parameter defaults.
 fn enter_function<'doc, 'src: 'doc>(
   lambda: Lambda<'doc, 'src>,
   scope: &mut Scope<'src, '_>,
   diagnostics: &mut Vec<Diagnostic>,
 ) {
   let mut frame = Vec::new();
-  if let Some(argument) = lambda.argument() {
-    frame.push(Cow::Borrowed(argument.text()));
+  if let Some(parameter) = lambda.parameter() {
+    frame.push(Cow::Borrowed(parameter.text()));
   }
-  if let Some(formals) = lambda.formal_set() {
+  if let Some(pattern) = lambda.parameter_pattern() {
     frame.extend(
-      formals
-        .formals()
-        .filter_map(|formal| formal.name())
+      pattern
+        .parameters()
+        .filter_map(|parameter| parameter.name())
         .map(|name| Cow::Borrowed(name.text())),
     );
   }
   scope.frames.push(frame);
-  if let Some(formals) = lambda.formal_set() {
-    for default in formals.formals().filter_map(|formal| formal.default()) {
+  if let Some(pattern) = lambda.parameter_pattern() {
+    for default in pattern
+      .parameters()
+      .filter_map(|parameter| parameter.default())
+    {
       validate_expression(default, scope, diagnostics);
     }
   }
@@ -920,9 +924,9 @@ mod tests {
   }
 
   #[test]
-  fn checks_formals_and_attribute_paths() {
-    assert!(has("{ x, x }: x", DiagnosticKind::DuplicateFormal));
-    assert!(has("x@{ x }: x", DiagnosticKind::DuplicateFormal));
+  fn checks_parameters_and_attribute_paths() {
+    assert!(has("{ x, x }: x", DiagnosticKind::DuplicateParameter));
+    assert!(has("x@{ x }: x", DiagnosticKind::DuplicateParameter));
     assert!(has("{ a = 1; a = 2; }", DiagnosticKind::DuplicateAttribute));
     assert!(has(
       "{ a = 1; a.b = 2; }",

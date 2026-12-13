@@ -189,7 +189,7 @@ impl<'src> Parser<'src> {
       {
         SyntaxKind::Lambda
       },
-      SyntaxKind::LeftBrace if self.looks_like_formal_set() => {
+      SyntaxKind::LeftBrace if self.looks_like_parameter_pattern() => {
         SyntaxKind::Lambda
       },
       SyntaxKind::AssertKeyword => SyntaxKind::Assert,
@@ -205,12 +205,12 @@ impl<'src> Parser<'src> {
       SyntaxKind::Lambda if self.at(SyntaxKind::Identifier) => {
         self.bump();
         if self.eat(SyntaxKind::At) {
-          self.parse_formal_set();
+          self.parse_parameter_pattern();
         }
         self.expect(SyntaxKind::Colon);
       },
       SyntaxKind::Lambda => {
-        self.parse_formal_set();
+        self.parse_parameter_pattern();
         if self.eat(SyntaxKind::At) {
           self.expect(SyntaxKind::Identifier);
         }
@@ -544,7 +544,7 @@ impl<'src> Parser<'src> {
     }
   }
 
-  fn parse_formal_set(&mut self) -> CompletedMarker {
+  fn parse_parameter_pattern(&mut self) -> CompletedMarker {
     let marker = self.start();
     self.expect(SyntaxKind::LeftBrace);
     while !self.at(SyntaxKind::RightBrace) && !self.at(SyntaxKind::Eof) {
@@ -552,21 +552,21 @@ impl<'src> Parser<'src> {
         self.eat(SyntaxKind::Comma);
         break;
       }
-      let formal = self.start();
+      let parameter = self.start();
       self.expect(SyntaxKind::Identifier);
       if self.eat(SyntaxKind::Question) {
         self.parse_expression();
       }
-      self.complete(formal, SyntaxKind::Formal);
+      self.complete(parameter, SyntaxKind::Parameter);
       if !self.eat(SyntaxKind::Comma) {
         break;
       }
     }
     self.expect(SyntaxKind::RightBrace);
-    self.complete(marker, SyntaxKind::FormalSet)
+    self.complete(marker, SyntaxKind::ParameterPattern)
   }
 
-  fn looks_like_formal_set(&self) -> bool {
+  fn looks_like_parameter_pattern(&self) -> bool {
     match (self.nth_kind(1), self.nth_kind(2), self.nth_kind(3)) {
       (SyntaxKind::Identifier, SyntaxKind::Comma | SyntaxKind::Question, _) => {
         true
@@ -793,7 +793,7 @@ mod tests {
   }
 
   #[test]
-  fn parses_functions_and_formals() {
+  fn parses_functions_and_parameters() {
     assert_valid("x: x");
     assert_valid("{ x, y ? 1, ... }@args: x + y");
     assert_valid("args@{ x, y }: x");

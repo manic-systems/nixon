@@ -72,8 +72,8 @@ pub enum DiagnosticKind {
   FloatOutOfRange,
   /// A path literal ends with a slash.
   TrailingSlashPath,
-  /// A function formal is declared more than once.
-  DuplicateFormal,
+  /// A function parameter is declared more than once.
+  DuplicateParameter,
   /// An attribute is bound more than once.
   DuplicateAttribute,
   /// A binding conflicts with a nested attribute path.
@@ -193,8 +193,8 @@ impl fmt::Display for Diagnostic {
       (DiagnosticKind::TrailingSlashPath, _) => {
         formatter.write_str("path literal has a trailing slash")
       },
-      (DiagnosticKind::DuplicateFormal, _) => {
-        formatter.write_str("function formal is declared more than once")
+      (DiagnosticKind::DuplicateParameter, _) => {
+        formatter.write_str("function parameter is declared more than once")
       },
       (DiagnosticKind::DuplicateAttribute, _) => {
         formatter.write_str("attribute is already defined")
