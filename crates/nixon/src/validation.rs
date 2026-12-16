@@ -31,6 +31,7 @@ use crate::{
     LetIn,
     Root,
     Select,
+    StringExpression,
     StringPart,
   },
 };
@@ -287,20 +288,37 @@ fn static_path<'doc, 'src: 'doc>(
         AttributeComponent::Identifier(token) => {
           Some(Cow::Borrowed(token.text()))
         },
-        AttributeComponent::String(string) => {
-          static_string(string.syntax().text())
-        },
+        AttributeComponent::String(string) => static_string(string),
         AttributeComponent::Interpolation(_) => None,
       }
     })
     .collect()
 }
 
-fn static_string(text: &str) -> Option<Cow<'_, str>> {
-  let body = text.strip_prefix('"')?.strip_suffix('"')?;
-  if body.contains("${") {
+/// Returns the value of a double-quoted string without interpolation.
+fn static_string<'src>(
+  string: StringExpression<'_, 'src>,
+) -> Option<Cow<'src, str>> {
+  // The node's text may include leading trivia, so read its tokens instead.
+  let mut children = string
+    .syntax()
+    .children()
+    .filter(|element| !element.kind().is_trivia());
+  if children.next()?.kind() != SyntaxKind::Quote {
     return None;
   }
+  let body = match children.next()? {
+    element if element.kind() == SyntaxKind::StringFragment => {
+      // If we don't have a closing quote following the StringFragment,
+      // we're not in a static string.
+      if children.next()?.kind() != SyntaxKind::Quote {
+        return None;
+      }
+      element.text()
+    },
+    element if element.kind() == SyntaxKind::Quote => "",
+    _ => return None,
+  };
   if !body.contains('\\') {
     return Some(Cow::Borrowed(body));
   }
@@ -723,7 +741,7 @@ fn first_static_component<'doc, 'src: 'doc>(
 ) -> Option<Cow<'src, str>> {
   match path.components().next()? {
     AttributeComponent::Identifier(token) => Some(Cow::Borrowed(token.text())),
-    AttributeComponent::String(string) => static_string(string.syntax().text()),
+    AttributeComponent::String(string) => static_string(string),
     AttributeComponent::Interpolation(_) => None,
   }
 }
@@ -884,6 +902,27 @@ mod tests {
     assert!(has(
       "{ a = 1; a.b = 2; }",
       DiagnosticKind::ConflictingAttribute
+    ));
+  }
+
+  #[test]
+  fn detects_duplicate_quoted_attribute_names() {
+    for source in [
+      r#"{ "a" = 1; "a" = 2; }"#,
+      r#"{ a = 1; /* c */ "a" = 2; }"#,
+      r#"{ "a\nb" = 1; "a\nb" = 2; }"#,
+      r#"{ "" = 1; "" = 2; }"#,
+      r#"let "a" = 1; "a" = 2; in a"#,
+    ] {
+      assert!(has(source, DiagnosticKind::DuplicateAttribute), "{source}");
+    }
+    assert!(!has(
+      r#"{ "a" = 1; "b" = 2; }"#,
+      DiagnosticKind::DuplicateAttribute
+    ));
+    assert!(!has(
+      r#"{ "a${"b"}" = 1; "a${"b"}" = 2; }"#,
+      DiagnosticKind::DuplicateAttribute
     ));
   }
 
