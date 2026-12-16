@@ -279,8 +279,12 @@ impl<'doc, 'src> Binding<'doc, 'src> {
 
 impl<'doc, 'src> Inherit<'doc, 'src> {
   /// Returns the optional source expression in `inherit (source)`.
+  ///
+  /// Quoted names such as `"a"` in `inherit "a" b;` are attributes, not a
+  /// source.
   #[must_use]
   pub fn source(self) -> Option<Expression<'doc, 'src>> {
+    self.0.token(SyntaxKind::LeftParen)?;
     expression_children(self.0).next()
   }
 
@@ -603,6 +607,8 @@ fn string_parts<'doc, 'src>(
 
 #[cfg(test)]
 mod tests {
+  use alloc::vec::Vec;
+
   use super::*;
   use crate::parse;
 
@@ -637,5 +643,35 @@ mod tests {
       panic!("expected list")
     };
     assert_eq!(list.items().count(), 2);
+  }
+
+  #[test]
+  #[expect(
+    clippy::expect_used,
+    reason = "The test needs each node in the fixture."
+  )]
+  #[expect(
+    clippy::panic,
+    reason = "Report an incorrect expression kind before traversal."
+  )]
+  fn inherit_source_requires_parentheses() {
+    let document =
+      parse(r#"{ inherit "a" b; inherit (s) c; }"#).expect("small source");
+    let root = Root::cast(document.root()).expect("root node");
+    let Expression::AttributeSet(set) =
+      root.expression().expect("root expression")
+    else {
+      panic!("expected attribute set")
+    };
+    let sources: Vec<_> = set
+      .entries()
+      .map(|entry| {
+        let AttributeEntry::Inherit(inherit) = entry else {
+          panic!("expected inherit")
+        };
+        inherit.source().map(|source| source.syntax().text())
+      })
+      .collect();
+    assert_eq!(sources, [None, Some("s")]);
   }
 }
