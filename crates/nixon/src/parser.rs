@@ -515,7 +515,14 @@ impl<'src> Parser<'src> {
   fn parse_attribute(&mut self) {
     match self.current.kind() {
       SyntaxKind::Identifier | SyntaxKind::OrKeyword => self.bump(),
-      SyntaxKind::Quote | SyntaxKind::IndentedQuote => {
+      SyntaxKind::Quote => {
+        self.parse_string();
+      },
+      SyntaxKind::IndentedQuote => {
+        // Nix's `string_attr` only accepts double-quoted strings.
+        // While we must not accept indented strings, we should
+        // keep them in the tree for recovery.
+        self.error_expected(Some(SyntaxKind::Identifier));
         self.parse_string();
       },
       SyntaxKind::InterpolationStart => {
@@ -806,6 +813,28 @@ mod tests {
     assert!(!document.is_valid());
     assert_eq!(document.root().text(), source);
     assert_ne!(document.diagnostics(), []);
+  }
+
+  #[test]
+  fn rejects_indented_string_attribute_names() {
+    assert_valid(r#"{ "a" = 1; }"#);
+    for source in [
+      "{ ''a'' = 1; }",
+      "{ a.''b'' = 1; }",
+      "{ inherit ''a''; }",
+      "{ }.''a''",
+      "{ } ? ''a''",
+    ] {
+      let document = parse(source).expect("small UTF-8 fixture");
+      assert_eq!(document.root().text(), source);
+      assert!(
+        document.diagnostics().iter().any(|diagnostic| {
+          diagnostic.kind() == DiagnosticKind::UnexpectedToken
+        }),
+        "{source}: {:#?}",
+        document.diagnostics()
+      );
+    }
   }
 
   #[test]
