@@ -1,9 +1,9 @@
 use alloc::{
   borrow::Cow,
-  collections::BTreeMap,
   string::String,
   vec::Vec,
 };
+use core::mem::size_of;
 
 use crate::{
   Diagnostic,
@@ -14,7 +14,13 @@ use crate::{
   ParseOptions,
   Severity,
   SyntaxKind,
+  TextRange,
+  TextSize,
   UrlLiteralPolicy,
+  allocator::{
+    SlotId,
+    Slots,
+  },
   ast::{
     AstNode,
     AttributeComponent,
@@ -36,16 +42,26 @@ use crate::{
   },
 };
 
+mod sibling_index;
+
+use sibling_index::{
+  PathNode,
+  SiblingIndex,
+};
+
 pub fn validate(
   document: &Document<'_>,
-  options: ParseOptions<'_>,
+  options: &ParseOptions<'_>,
+  scratch: &mut ValidationScratch,
 ) -> Vec<Diagnostic> {
+  scratch.reset();
   let mut diagnostics = Vec::new();
-  validate_tokens(document, options, &mut diagnostics);
-  validate_nodes(document, &mut diagnostics);
+  validate_tokens(document, *options, &mut diagnostics);
+  validate_nodes(document, &mut diagnostics, scratch);
   if options.validate_identifiers {
-    validate_identifiers(document, options, &mut diagnostics);
+    validate_identifiers(document, *options, &mut diagnostics);
   }
+  scratch.reset();
   diagnostics
 }
 
@@ -104,7 +120,11 @@ fn validate_tokens(
   clippy::expect_used,
   reason = "The match checks the node kind before each cast."
 )]
-fn validate_nodes(document: &Document<'_>, diagnostics: &mut Vec<Diagnostic>) {
+fn validate_nodes(
+  document: &Document<'_>,
+  diagnostics: &mut Vec<Diagnostic>,
+  scratch: &mut ValidationScratch,
+) {
   #[expect(
     clippy::cast_possible_truncation,
     reason = "The tree builder limits the element count to 24 bits."
@@ -133,6 +153,8 @@ fn validate_nodes(document: &Document<'_>, diagnostics: &mut Vec<Diagnostic>) {
           AttributeSet::cast(node).expect("kind checked").entries(),
           false,
           diagnostics,
+          document.source(),
+          scratch,
         );
       },
       SyntaxKind::LetIn => {
@@ -140,6 +162,8 @@ fn validate_nodes(document: &Document<'_>, diagnostics: &mut Vec<Diagnostic>) {
           LetIn::cast(node).expect("kind checked").entries(),
           true,
           diagnostics,
+          document.source(),
+          scratch,
         );
       },
       SyntaxKind::LegacyLet => {
@@ -147,6 +171,8 @@ fn validate_nodes(document: &Document<'_>, diagnostics: &mut Vec<Diagnostic>) {
           LegacyLet::cast(node).expect("kind checked").entries(),
           false,
           diagnostics,
+          document.source(),
+          scratch,
         );
       },
       _ => {},
@@ -199,36 +225,31 @@ fn validate_entries<'doc, 'src: 'doc>(
   entries: impl Iterator<Item = AttributeEntry<'doc, 'src>>,
   is_let: bool,
   diagnostics: &mut Vec<Diagnostic>,
+  source: &str,
+  scratch: &mut ValidationScratch,
 ) {
-  let mut leaves = Vec::new();
-  collect_leaf_paths(entries, &[], is_let, diagnostics, &mut leaves);
-  let mut paths = PathTrie::default();
-  for (path, range) in leaves {
-    if let Some(kind) = paths.insert(path) {
-      diagnostics.push(Diagnostic::validation(
-        kind,
-        Severity::Error,
-        range,
-        SyntaxKind::AttributePath,
-      ));
-    }
-  }
+  scratch.reset();
+  insert_entries(entries, is_let, diagnostics, source, scratch);
+  // Dynamic-attribute diagnostics precede path conflicts for each entry group.
+  diagnostics.append(&mut scratch.conflicts);
+  scratch.reset();
 }
 
-fn collect_leaf_paths<'doc, 'src: 'doc>(
+fn insert_entries<'doc, 'src: 'doc>(
   entries: impl Iterator<Item = AttributeEntry<'doc, 'src>>,
-  prefix: &[Cow<'src, str>],
   is_let: bool,
   diagnostics: &mut Vec<Diagnostic>,
-  leaves: &mut Vec<(Vec<Cow<'src, str>>, crate::TextRange)>,
+  source: &str,
+  scratch: &mut ValidationScratch,
 ) {
   for entry in entries {
+    let prefix_len = scratch.prefix.len();
     match entry {
       AttributeEntry::Binding(binding) => {
         let Some(path) = binding.path() else {
           continue;
         };
-        let Some(components) = static_path(path) else {
+        if !scratch.extend_path(path) {
           if is_let {
             diagnostics.push(Diagnostic::validation(
               DiagnosticKind::DynamicAttributeInLet,
@@ -238,33 +259,37 @@ fn collect_leaf_paths<'doc, 'src: 'doc>(
             ));
           }
           continue;
-        };
-        let mut full_path = Vec::with_capacity(prefix.len() + components.len());
-        full_path.extend_from_slice(prefix);
-        full_path.extend(components);
+        }
         if let Some(Expression::AttributeSet(set)) = binding.value() {
-          collect_leaf_paths(
-            set.entries(),
-            &full_path,
-            false,
-            diagnostics,
-            leaves,
-          );
+          insert_entries(set.entries(), false, diagnostics, source, scratch);
         } else {
-          leaves.push((full_path, path.syntax().range()));
+          scratch.insert_leaf(source, path.syntax().range());
         }
       },
       AttributeEntry::Inherit(inherit) => {
         for name in inherit.identifiers() {
-          let mut full_path = Vec::with_capacity(prefix.len() + 1);
-          full_path.extend_from_slice(prefix);
-          full_path.push(Cow::Borrowed(name.text()));
-          leaves.push((full_path, name.range()));
+          scratch
+            .prefix
+            .push(StaticName::source(name.range(), name.text()));
+          scratch.insert_leaf(source, name.range());
+          scratch.prefix.truncate(prefix_len);
+        }
+        for name in inherit.quoted_identifiers() {
+          if let Some(static_name) = scratch.string_name(name) {
+            scratch.prefix.push(static_name);
+            scratch.insert_leaf(source, name.syntax().range());
+            scratch.prefix.truncate(prefix_len);
+          }
         }
         if inherit
           .syntax()
           .child_nodes()
           .any(|node| node.kind() == SyntaxKind::Interpolation)
+          || inherit.quoted_identifiers().any(|name| {
+            name
+              .parts()
+              .any(|part| matches!(part, StringPart::Interpolation(_)))
+          })
         {
           diagnostics.push(Diagnostic::validation(
             DiagnosticKind::DynamicAttributeInInherit,
@@ -275,93 +300,248 @@ fn collect_leaf_paths<'doc, 'src: 'doc>(
         }
       },
     }
+    scratch.prefix.truncate(prefix_len);
   }
 }
 
-fn static_path<'doc, 'src: 'doc>(
-  path: AttributePath<'doc, 'src>,
-) -> Option<Vec<Cow<'src, str>>> {
-  path
-    .components()
-    .map(|component| {
-      match component {
-        AttributeComponent::Identifier(token) => {
-          Some(Cow::Borrowed(token.text()))
-        },
-        AttributeComponent::String(string) => static_string(string),
-        AttributeComponent::Interpolation(_) => None,
-      }
-    })
-    .collect()
+struct QuotedBody<'src> {
+  text:  &'src str,
+  range: TextRange,
 }
 
-/// Returns the value of a double-quoted string without interpolation.
+impl<'src> QuotedBody<'src> {
+  fn from_expression(string: StringExpression<'_, 'src>) -> Option<Self> {
+    let node = string.syntax();
+    let mut children =
+      node.children().filter(|child| !child.kind().is_trivia());
+    let opening = children
+      .next()
+      .filter(|child| child.kind() == SyntaxKind::Quote)?;
+    let closing = children
+      .find(|child| child.kind() != SyntaxKind::StringFragment)
+      .filter(|child| child.kind() == SyntaxKind::Quote)?;
+    let range = TextRange::new(opening.range().end(), closing.range().start());
+    let node_start = node.range().start().as_usize();
+    let text = &node.text()[range.start().as_usize() - node_start
+      ..range.end().as_usize() - node_start];
+    Some(Self { text, range })
+  }
+}
+
+#[inline(never)]
+#[expect(
+  clippy::expect_used,
+  reason = "Unescaping ASCII backslashes preserves the source's UTF-8."
+)]
 fn static_string<'src>(
   string: StringExpression<'_, 'src>,
 ) -> Option<Cow<'src, str>> {
-  // The node's text may include leading trivia, so read its tokens instead.
-  let mut children = string
-    .syntax()
-    .children()
-    .filter(|element| !element.kind().is_trivia());
-  if children.next()?.kind() != SyntaxKind::Quote {
-    return None;
-  }
-  let body = match children.next()? {
-    element if element.kind() == SyntaxKind::StringFragment => {
-      // If we don't have a closing quote following the StringFragment,
-      // we're not in a static string.
-      if children.next()?.kind() != SyntaxKind::Quote {
-        return None;
-      }
-      element.text()
-    },
-    element if element.kind() == SyntaxKind::Quote => "",
-    _ => return None,
-  };
+  let body = QuotedBody::from_expression(string)?.text;
   if !body.contains('\\') {
     return Some(Cow::Borrowed(body));
   }
-  let mut result = String::with_capacity(body.len());
-  let mut chars = body.chars();
-  while let Some(character) = chars.next() {
-    if character == '\\' {
-      let escaped = chars.next()?;
-      result.push(match escaped {
-        'n' => '\n',
-        'r' => '\r',
-        't' => '\t',
+  let mut decoded = Vec::with_capacity(body.len());
+  decode_static_string(body, &mut decoded)?;
+  Some(Cow::Owned(String::from_utf8(decoded).expect("valid UTF-8")))
+}
+
+#[inline(never)]
+fn decode_static_string(body: &str, decoded: &mut Vec<u8>) -> Option<()> {
+  let mut bytes = body.bytes();
+  while let Some(byte) = bytes.next() {
+    decoded.push(if byte == b'\\' {
+      match bytes.next()? {
+        b'n' => b'\n',
+        b'r' => b'\r',
+        b't' => b'\t',
         other => other,
-      });
+      }
     } else {
-      result.push(character);
+      byte
+    });
+  }
+  Some(())
+}
+
+const RETAINED_BUFFER_BYTES: usize = 4096;
+
+// Suffixes distinguish common-prefix names without rescanning the whole name.
+// Exact bytes still resolve collisions in the balanced sibling tree.
+#[inline(never)]
+fn name_fingerprint(bytes: &[u8]) -> u32 {
+  let mut suffix = [0; size_of::<u32>()];
+  let count = bytes.len().min(suffix.len());
+  suffix[..count].copy_from_slice(&bytes[bytes.len() - count..]);
+  u32::from_be_bytes(suffix)
+}
+
+#[derive(Clone, Copy)]
+struct StaticName {
+  range:       TextRange,
+  fingerprint: u32,
+  decoded:     bool,
+}
+
+impl StaticName {
+  fn source(range: TextRange, text: &str) -> Self {
+    Self {
+      range,
+      fingerprint: name_fingerprint(text.as_bytes()),
+      decoded: false,
     }
   }
-  Some(Cow::Owned(result))
+
+  fn bytes<'a>(self, source: &'a str, decoded: &'a [u8]) -> &'a [u8] {
+    let bytes = if self.decoded {
+      decoded
+    } else {
+      source.as_bytes()
+    };
+    &bytes[self.range.start().as_usize()..self.range.end().as_usize()]
+  }
 }
 
 #[derive(Default)]
-struct PathTrie<'src> {
-  terminal: bool,
-  children: BTreeMap<Cow<'src, str>, Self>,
+pub struct ValidationScratch {
+  nodes:     Slots<PathNode>,
+  root:      Option<SlotId>,
+  prefix:    Vec<StaticName>,
+  decoded:   Vec<u8>,
+  conflicts: Vec<Diagnostic>,
 }
 
-impl<'src> PathTrie<'src> {
-  fn insert(&mut self, path: Vec<Cow<'src, str>>) -> Option<DiagnosticKind> {
-    let mut current = self;
-    for component in path {
-      if current.terminal {
+impl ValidationScratch {
+  pub(crate) fn reset(&mut self) {
+    self.nodes.reset();
+    self.root = None;
+    self.prefix.clear();
+    self.decoded.clear();
+    self.conflicts.clear();
+    if self.prefix.capacity() * size_of::<StaticName>() > RETAINED_BUFFER_BYTES
+    {
+      self.prefix = Vec::new();
+    }
+    if self.decoded.capacity() > RETAINED_BUFFER_BYTES {
+      self.decoded = Vec::new();
+    }
+    if self.conflicts.capacity() * size_of::<Diagnostic>()
+      > RETAINED_BUFFER_BYTES
+    {
+      self.conflicts = Vec::new();
+    }
+  }
+
+  pub(crate) fn trim(&mut self) {
+    self.nodes.trim();
+    self.prefix = Vec::new();
+    self.decoded = Vec::new();
+    self.conflicts = Vec::new();
+  }
+
+  pub(crate) fn allocated_bytes(&self) -> usize {
+    self.nodes.allocated_bytes()
+      + self.prefix.capacity() * size_of::<StaticName>()
+      + self.decoded.capacity()
+      + self.conflicts.capacity() * size_of::<Diagnostic>()
+  }
+
+  fn extend_path(&mut self, path: AttributePath<'_, '_>) -> bool {
+    let prefix_len = self.prefix.len();
+    let decoded_len = self.decoded.len();
+    for component in path.components() {
+      let name = match component {
+        AttributeComponent::Identifier(token) => {
+          Some(StaticName::source(token.range(), token.text()))
+        },
+        AttributeComponent::String(string) => self.string_name(string),
+        AttributeComponent::Interpolation(_) => None,
+      };
+      let Some(name) = name else {
+        self.prefix.truncate(prefix_len);
+        self.decoded.truncate(decoded_len);
+        return false;
+      };
+      self.prefix.push(name);
+    }
+    true
+  }
+
+  #[expect(
+    clippy::expect_used,
+    reason = "Decoded names occupy no more bytes than their source ranges."
+  )]
+  fn string_name(
+    &mut self,
+    string: StringExpression<'_, '_>,
+  ) -> Option<StaticName> {
+    let QuotedBody { text: body, range } = QuotedBody::from_expression(string)?;
+    if !body.contains('\\') {
+      return Some(StaticName::source(range, body));
+    }
+    let start = self.decoded.len();
+    decode_static_string(body, &mut self.decoded)?;
+    Some(StaticName {
+      range:       TextRange::new(
+        TextSize::new(u32::try_from(start).expect("source fits in u32")),
+        TextSize::new(
+          u32::try_from(self.decoded.len()).expect("source fits in u32"),
+        ),
+      ),
+      fingerprint: name_fingerprint(&self.decoded[start..]),
+      decoded:     true,
+    })
+  }
+
+  fn insert_leaf(&mut self, source: &str, range: TextRange) {
+    let root = *self.root.get_or_insert_with(|| {
+      self.nodes.push(PathNode::new(StaticName {
+        range:       TextRange::default(),
+        fingerprint: 0,
+        decoded:     false,
+      }))
+    });
+    let mut paths = PathTree {
+      index: SiblingIndex::new(&mut self.nodes, source, &self.decoded),
+    };
+    if let Some(kind) = paths.insert_path(root, &self.prefix) {
+      self.record_conflict(kind, range);
+    }
+  }
+
+  fn record_conflict(&mut self, kind: DiagnosticKind, range: TextRange) {
+    self.conflicts.push(Diagnostic::validation(
+      kind,
+      Severity::Error,
+      range,
+      SyntaxKind::AttributePath,
+    ));
+  }
+}
+
+struct PathTree<'a> {
+  index: SiblingIndex<'a>,
+}
+
+impl PathTree<'_> {
+  fn insert_path(
+    &mut self,
+    mut current: SlotId,
+    prefix: &[StaticName],
+  ) -> Option<DiagnosticKind> {
+    for &name in prefix {
+      if self.index.node(current).terminal {
         return Some(DiagnosticKind::ConflictingAttribute);
       }
-      current = current.children.entry(component).or_default();
+      current = self.index.get_or_insert(current, name);
     }
-    if current.terminal {
+    let node = self.index.node_mut(current);
+    if node.terminal {
       Some(DiagnosticKind::DuplicateAttribute)
-    } else if current.children.is_empty() {
-      current.terminal = true;
-      None
-    } else {
+    } else if node.has_children() {
       Some(DiagnosticKind::ConflictingAttribute)
+    } else {
+      node.terminal = true;
+      None
     }
   }
 }
@@ -709,6 +889,18 @@ fn validate_entry<'doc, 'src: 'doc>(
             ));
           }
         }
+        for name in inherit.quoted_identifiers() {
+          if let Some(value) = static_string(name)
+            && !scope.contains(&value)
+          {
+            diagnostics.push(Diagnostic::validation(
+              DiagnosticKind::UndefinedVariable,
+              Severity::Error,
+              name.syntax().range(),
+              SyntaxKind::String,
+            ));
+          }
+        }
       }
     },
   }
@@ -730,6 +922,7 @@ fn collect_entry_names<'doc, 'src: 'doc>(
       AttributeEntry::Inherit(inherit) => {
         names
           .extend(inherit.identifiers().map(|name| Cow::Borrowed(name.text())));
+        names.extend(inherit.quoted_identifiers().filter_map(static_string));
       },
     }
   }
@@ -873,12 +1066,35 @@ const BASE_GLOBALS: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
-  use super::BASE_GLOBALS;
+  use alloc::{
+    string::String,
+    vec::Vec,
+  };
+  use core::fmt::Write;
+
+  use super::{
+    BASE_GLOBALS,
+    PathNode,
+    PathTree,
+    SiblingIndex,
+    StaticName,
+    ValidationScratch,
+    validate,
+  };
   use crate::{
     DiagnosticKind,
     ParseOptions,
+    TextRange,
+    TextSize,
     UrlLiteralPolicy,
+    allocator::Slots,
+    ast::{
+      AstNode,
+      AttributeEntry,
+      AttributeSet,
+    },
     parse,
+    parse_syntax,
     parse_with_options,
   };
 
@@ -903,27 +1119,314 @@ mod tests {
       "{ a = 1; a.b = 2; }",
       DiagnosticKind::ConflictingAttribute
     ));
+    assert!(has(
+      "{ a.b = 1; a = 2; }",
+      DiagnosticKind::ConflictingAttribute
+    ));
+    assert!(has(
+      "{ a.b = 1; a = { b = 2; }; }",
+      DiagnosticKind::DuplicateAttribute
+    ));
   }
 
   #[test]
-  fn detects_duplicate_quoted_attribute_names() {
+  fn escaped_static_names_are_equivalent() {
     for source in [
-      r#"{ "a" = 1; "a" = 2; }"#,
-      r#"{ a = 1; /* c */ "a" = 2; }"#,
-      r#"{ "a\nb" = 1; "a\nb" = 2; }"#,
-      r#"{ "" = 1; "" = 2; }"#,
-      r#"let "a" = 1; "a" = 2; in a"#,
+      r#"{"\a"=1;a=2;}"#,
+      "{\"\\n\\r\\t\"=1;\"\n\r\t\"=2;}",
+      "{\"\\\u{e9}\"=1;\"\u{e9}\"=2;}",
     ] {
-      assert!(has(source, DiagnosticKind::DuplicateAttribute), "{source}");
+      assert!(has(source, DiagnosticKind::DuplicateAttribute));
     }
-    assert!(!has(
-      r#"{ "a" = 1; "b" = 2; }"#,
-      DiagnosticKind::DuplicateAttribute
+  }
+
+  #[test]
+  #[expect(
+    clippy::expect_used,
+    reason = "The quoted attribute fixtures fit compact offsets."
+  )]
+  fn quoted_names_ignore_leading_trivia() {
+    for source in [
+      r#"{ "a"=1;a=2;}"#,
+      "{\n# leading comment\n\"a\"=1;\"a\"=2;}",
+      r#"{/* \"${not_an_interpolation}\" */ "a"=1;"a"=2;}"#,
+      r#"{a./* component comment */ "b"=1;a.b=2;}"#,
+      r#"{ "a\tb"=1; "a\tb"=2;}"#,
+      r#"{ ""=1; ""=2;}"#,
+      r#"{ " a "=1;a=2; " a "=3;}"#,
+      r#"{ "\${name}"=1; "\${name}"=2;}"#,
+    ] {
+      let document = parse(source).expect("quoted attribute fixture");
+      let diagnostic_kinds: Vec<_> = document
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| diagnostic.kind())
+        .collect();
+      assert_eq!(
+        diagnostic_kinds,
+        [DiagnosticKind::DuplicateAttribute],
+        "{source}"
+      );
+    }
+    let dynamic_source = r#"{ "${"a"}"=1; "${"a"}"=2;}"#;
+    assert!(
+      parse(dynamic_source)
+        .expect("dynamic attribute fixture")
+        .is_valid()
+    );
+    let quoted_binding = r#"let /* binding comment */ "a" = 1; in a"#;
+    assert!(
+      parse(quoted_binding)
+        .expect("quoted binding fixture")
+        .is_valid()
+    );
+  }
+
+  #[test]
+  fn validates_quoted_inherit_names() {
+    // A quoted name is looked up in the enclosing scope, like an
+    // identifier.
+    assert!(has(
+      r#"{ inherit "a"; }"#,
+      DiagnosticKind::UndefinedVariable
+    ));
+    assert!(has(
+      r#"{ inherit "a" b; }"#,
+      DiagnosticKind::UndefinedVariable
     ));
     assert!(!has(
-      r#"{ "a${"b"}" = 1; "a${"b"}" = 2; }"#,
+      r#"let a = 1; in { inherit "a"; }"#,
+      DiagnosticKind::UndefinedVariable
+    ));
+    // Dynamic names cannot be resolved statically.
+    assert!(!has(
+      r#"{ inherit "a${"b"}"; }"#,
+      DiagnosticKind::UndefinedVariable
+    ));
+    // Dynamic names are not allowed in inherit at all.
+    assert!(has(
+      r#"{ inherit "a${"b"}"; }"#,
+      DiagnosticKind::DynamicAttributeInInherit
+    ));
+    // Quoted names also participate in duplicate detection.
+    assert!(has(
+      r#"{ a = 1; inherit "a"; }"#,
       DiagnosticKind::DuplicateAttribute
     ));
+  }
+
+  #[test]
+  #[expect(
+    clippy::expect_used,
+    reason = "The collision fixture fits compact offsets."
+  )]
+  fn same_suffix_names_remain_distinct_when_fingerprints_collide() {
+    let document = parse(
+      r#"{"first_ending_tail"=1;"other_ending_tail"=2;"first_ending_tail"=3;}"#,
+    )
+    .expect("same-suffix attribute fixture");
+    let diagnostic_kinds: Vec<_> = document
+      .diagnostics()
+      .iter()
+      .map(|diagnostic| diagnostic.kind())
+      .collect();
+    assert_eq!(diagnostic_kinds, [DiagnosticKind::DuplicateAttribute]);
+  }
+
+  #[test]
+  fn fingerprint_collisions_preserve_distinct_names_and_duplicates() {
+    let colliding_names = [0, 1, 2, 3, 4, 5, 6].map(|start| {
+      StaticName {
+        range:       TextRange::new(
+          TextSize::new(start),
+          TextSize::new(start + 1),
+        ),
+        fingerprint: 0,
+        decoded:     false,
+      }
+    });
+    let [
+      first_inline_name,
+      second_inline_name,
+      ..,
+      last_overflow_name,
+    ] = colliding_names;
+    let mut nodes = Slots::default();
+    let root = nodes.push(PathNode::new(first_inline_name));
+    let mut paths = PathTree {
+      index: SiblingIndex::new(&mut nodes, "abcdefg", &[]),
+    };
+    for name in colliding_names {
+      assert_eq!(paths.insert_path(root, &[name]), None);
+    }
+    for name in colliding_names.into_iter().rev() {
+      assert_eq!(
+        paths.insert_path(root, &[name]),
+        Some(DiagnosticKind::DuplicateAttribute)
+      );
+    }
+    assert_eq!(
+      paths.insert_path(root, &[first_inline_name, second_inline_name]),
+      Some(DiagnosticKind::ConflictingAttribute)
+    );
+    assert_eq!(
+      paths.insert_path(root, &[last_overflow_name, first_inline_name]),
+      Some(DiagnosticKind::ConflictingAttribute)
+    );
+    assert_eq!(nodes.len(), colliding_names.len() + 1);
+  }
+
+  #[test]
+  #[expect(
+    clippy::expect_used,
+    reason = "The fixture contains three binding paths."
+  )]
+  fn dynamic_paths_restore_name_buffers() {
+    let source = r#"{"a\tb"=1;"discard\n".${"dynamic"}=2;"a\tb"=3;}"#;
+    let document = parse_syntax(source).expect("small source");
+    let set = document
+      .root()
+      .child_nodes()
+      .find_map(AttributeSet::cast)
+      .expect("attribute set fixture");
+    let mut paths = set.entries().filter_map(|entry| {
+      match entry {
+        AttributeEntry::Binding(binding) => binding.path(),
+        AttributeEntry::Inherit(_) => None,
+      }
+    });
+    let mut scratch = ValidationScratch::default();
+    let initial_path = paths.next().expect("initial static path");
+    assert!(scratch.extend_path(initial_path));
+    scratch.insert_leaf(source, initial_path.syntax().range());
+    let prefix_before_failure = scratch.prefix.len();
+    let decoded_before_failure = scratch.decoded.clone();
+    let dynamic_path = paths.next().expect("dynamic path");
+    assert!(!scratch.extend_path(dynamic_path));
+    assert_eq!(scratch.prefix.len(), prefix_before_failure);
+    assert_eq!(scratch.decoded, decoded_before_failure);
+    assert_eq!(
+      scratch
+        .prefix
+        .first()
+        .expect("preserved initial static name")
+        .bytes(source, &scratch.decoded),
+      b"a\tb"
+    );
+    scratch.prefix.clear();
+    let duplicate_path = paths.next().expect("duplicate static path");
+    assert!(scratch.extend_path(duplicate_path));
+    scratch.insert_leaf(source, duplicate_path.syntax().range());
+    assert_eq!(scratch.conflicts.len(), 1);
+    assert_eq!(
+      scratch.conflicts[0].kind(),
+      DiagnosticKind::DuplicateAttribute
+    );
+  }
+
+  #[test]
+  #[expect(
+    clippy::expect_used,
+    reason = "The test fixtures must fit in a syntax tree."
+  )]
+  fn merges_nested_sets_and_skips_dynamic_siblings() {
+    assert!(
+      parse("{ a.b = 1; a.c = 2; a = { d = 3; }; }")
+        .expect("small source")
+        .is_valid()
+    );
+    let source = r#"{ a.${"dynamic"} = 1; a.c = 2; a.c = 3; a = 4; }"#;
+    let document = parse(source).expect("small source");
+    let kinds: Vec<_> = document
+      .diagnostics()
+      .iter()
+      .map(|diagnostic| diagnostic.kind())
+      .collect();
+    assert_eq!(kinds, [
+      DiagnosticKind::DuplicateAttribute,
+      DiagnosticKind::ConflictingAttribute
+    ]);
+  }
+
+  #[test]
+  #[expect(
+    clippy::expect_used,
+    reason = "The test fixture must fit in a syntax tree."
+  )]
+  fn preserves_dynamic_then_conflict_diagnostic_order() {
+    let document =
+      parse(r#"let a = 1; a = 2; ${"dynamic"} = 3; b.c = 1; b = 2; in 0"#)
+        .expect("small source");
+    let kinds: Vec<_> = document
+      .diagnostics()
+      .iter()
+      .map(|diagnostic| diagnostic.kind())
+      .collect();
+    assert_eq!(kinds, [
+      DiagnosticKind::DynamicAttributeInLet,
+      DiagnosticKind::DuplicateAttribute,
+      DiagnosticKind::ConflictingAttribute,
+    ]);
+  }
+
+  #[test]
+  #[expect(
+    clippy::expect_used,
+    reason = "The test fixture must fit in a syntax tree."
+  )]
+  fn high_fanout_reports_conflicts_in_insertion_order() {
+    for stride in [1, 4095, 2053] {
+      let mut source = String::from("{");
+      for ordinal in 0..4096 {
+        let index = ordinal * stride % 4096;
+        write!(source, "k{index:04} = 0;").expect("writing to String");
+      }
+      source.push_str("k4095 = 1; k0000 = 1; k2048.x = 1; }");
+      let document = parse(&source).expect("small source");
+      let conflicts: Vec<_> = document
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+          let range = diagnostic.range();
+          (
+            diagnostic.kind(),
+            &source[range.start().as_usize()..range.end().as_usize()],
+          )
+        })
+        .collect();
+      assert_eq!(conflicts, [
+        (DiagnosticKind::DuplicateAttribute, "k4095"),
+        (DiagnosticKind::DuplicateAttribute, " k0000"),
+        (DiagnosticKind::ConflictingAttribute, " k2048.x"),
+      ]);
+    }
+  }
+
+  #[test]
+  #[expect(
+    clippy::expect_used,
+    reason = "The test fixtures must fit in a syntax tree."
+  )]
+  fn scratch_resets_across_source_lifetimes() {
+    let mut scratch = ValidationScratch::default();
+    let options = ParseOptions::default();
+    {
+      let source = String::from(r#"{"a\tb"=1;"a\tb"=2;}"#);
+      let document = parse_syntax(&source).expect("small source");
+      let diagnostics = validate(&document, &options, &mut scratch);
+      assert_eq!(diagnostics.len(), 1);
+      assert_eq!(diagnostics[0].kind(), DiagnosticKind::DuplicateAttribute);
+    }
+    let retained = scratch.allocated_bytes();
+    assert!(retained > 0);
+    {
+      let source = String::from("{ x = 0; }");
+      let document = parse_syntax(&source).expect("small source");
+      assert_eq!(validate(&document, &options, &mut scratch), []);
+    }
+    assert_eq!(scratch.allocated_bytes(), retained);
+    scratch.trim();
+    assert_eq!(scratch.allocated_bytes(), 0);
   }
 
   #[test]
