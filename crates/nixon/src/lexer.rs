@@ -1,7 +1,4 @@
-use alloc::{
-  vec,
-  vec::Vec,
-};
+use alloc::vec::Vec;
 
 use crate::{
   SyntaxKind,
@@ -53,7 +50,7 @@ impl Token {
 ///
 /// Iteration panics if the next token ends after [`TextSize::MAX`] bytes.
 #[must_use]
-pub fn tokenize(source: &str) -> Tokenizer<'_> {
+pub const fn tokenize(source: &str) -> Tokenizer<'_> {
   Tokenizer::new(source)
 }
 
@@ -65,21 +62,70 @@ enum Mode {
   Path,
 }
 
+const INLINE_MODES: usize = 8;
+
+#[derive(Clone, Debug)]
+struct ModeStack {
+  inline:   [Mode; INLINE_MODES],
+  len:      usize,
+  overflow: Vec<Mode>,
+}
+
+impl ModeStack {
+  const fn new() -> Self {
+    Self {
+      inline:   [Mode::Default; INLINE_MODES],
+      len:      1,
+      overflow: Vec::new(),
+    }
+  }
+
+  const fn len(&self) -> usize {
+    self.len
+  }
+
+  fn push(&mut self, mode: Mode) {
+    if self.len < INLINE_MODES {
+      self.inline[self.len] = mode;
+    } else {
+      self.overflow.push(mode);
+    }
+    self.len += 1;
+  }
+
+  fn pop(&mut self) -> Option<Mode> {
+    let mode = self.last().copied()?;
+    if self.len > INLINE_MODES {
+      self.overflow.pop();
+    }
+    self.len -= 1;
+    Some(mode)
+  }
+
+  fn last(&self) -> Option<&Mode> {
+    if self.len > INLINE_MODES {
+      self.overflow.last()
+    } else {
+      self.inline[..self.len].last()
+    }
+  }
+}
+
 /// A streaming tokenizer for Nix source code.
 #[derive(Clone, Debug)]
 pub struct Tokenizer<'src> {
   source:   &'src str,
   position: usize,
-  modes:    Vec<Mode>,
+  modes:    ModeStack,
   finished: bool,
 }
 
 impl<'src> Tokenizer<'src> {
-  fn new(source: &'src str) -> Self {
+  const fn new(source: &'src str) -> Self {
     Self {
       source,
       position: 0,
-      modes: vec![Mode::Default],
+      modes: ModeStack::new(),
       finished: false,
     }
   }
@@ -686,6 +732,65 @@ mod tests {
       .map(|token| token.text(source))
       .collect();
     assert_eq!(rebuilt, source);
+  }
+
+  #[test]
+  fn tokenizes_interpolation_beyond_inline_modes() {
+    let depth = INLINE_MODES * 3;
+    let source = "\"${".repeat(depth) + "x" + &"}\"".repeat(depth);
+    let tokens: Vec<_> = tokenize(&source).collect();
+    let mut expected = Vec::new();
+    for _ in 0..depth {
+      expected.extend([SyntaxKind::Quote, SyntaxKind::InterpolationStart]);
+    }
+    expected.push(SyntaxKind::Identifier);
+    for _ in 0..depth {
+      expected.extend([SyntaxKind::RightBrace, SyntaxKind::Quote]);
+    }
+    expected.push(SyntaxKind::Eof);
+    assert_eq!(
+      tokens.iter().copied().map(Token::kind).collect::<Vec<_>>(),
+      expected
+    );
+    let rebuilt: String =
+      tokens.iter().map(|token| token.text(&source)).collect();
+    assert_eq!(rebuilt, source);
+  }
+
+  #[test]
+  #[expect(
+    clippy::expect_used,
+    reason = "The nested fixture must emit each delimiter."
+  )]
+  fn tokenizer_clones_remain_independent_across_overflow_boundary() {
+    let depth = INLINE_MODES * 3;
+    let source = "\"${".repeat(depth) + "x" + &"}\"".repeat(depth);
+    let mut original = tokenize(&source);
+    assert_eq!(original.clone().modes.overflow.capacity(), 0);
+    for _ in 0..depth {
+      assert_eq!(
+        original.next().expect("opening quote").kind(),
+        SyntaxKind::Quote
+      );
+      assert_eq!(
+        original.next().expect("interpolation start").kind(),
+        SyntaxKind::InterpolationStart
+      );
+    }
+    assert_ne!(original.modes.overflow, []);
+    let deep_clone = original.clone();
+    let mut consumed = Vec::new();
+    while original.modes.len() >= INLINE_MODES {
+      consumed.push(original.next().expect("nested closing delimiter"));
+    }
+    assert_eq!(original.modes.overflow, []);
+    assert!(original.modes.overflow.capacity() > 0);
+    let shallow_clone = original.clone();
+    assert_eq!(shallow_clone.modes.overflow.capacity(), 0);
+    let remaining: Vec<_> = original.collect();
+    assert_eq!(shallow_clone.collect::<Vec<_>>(), remaining);
+    consumed.extend(remaining);
+    assert_eq!(deep_clone.collect::<Vec<_>>(), consumed);
   }
 
   #[test]
