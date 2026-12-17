@@ -303,6 +303,11 @@ impl<T> Slots<T> {
   }
 
   #[inline(never)]
+  pub(crate) fn get(&self, slot: SlotId) -> &T {
+    &self.0.slab(slot.get() >> MAX_SHIFT)[slot.get() & (MAX_LEN - 1)]
+  }
+
+  #[inline(never)]
   pub(crate) fn get_mut(&mut self, slot: SlotId) -> &mut T {
     &mut self.0.slab_mut(slot.get() >> MAX_SHIFT)[slot.get() & (MAX_LEN - 1)]
   }
@@ -411,7 +416,7 @@ mod tests {
         let physical_slot = slots.push(logical_index);
         let record_index = RecordIndex::new(logical_index);
         assert_eq!(physical_slot, Slots::<usize>::slot(record_index));
-        assert_eq!(*slots.get_mut(physical_slot), logical_index);
+        assert_eq!(*slots.get(physical_slot), logical_index);
         *slots.get_mut(physical_slot) += 1;
         assert_eq!(*slots.get_index(record_index), logical_index + 1);
       }

@@ -17,7 +17,10 @@ use crate::{
     EventBuffer,
     build_tree,
   },
-  validation::validate,
+  validation::{
+    ValidationScratch,
+    validate,
+  },
 };
 
 /// Controls syntax features and validation performed during parsing.
@@ -92,7 +95,8 @@ pub fn parse_with_options<'src>(
   options: ParseOptions<'_>,
 ) -> Result<Document<'src>, InputError> {
   let mut document = parse_syntax(source)?;
-  let diagnostics = validate(&document, options);
+  let diagnostics =
+    validate(&document, &options, &mut ValidationScratch::default());
   document.push_diagnostics(diagnostics);
   Ok(document)
 }
@@ -115,6 +119,7 @@ pub fn parse_bytes(source: &[u8]) -> Result<Document<'_>, InputError> {
 pub struct ParserWorkspace {
   events:          EventBuffer,
   trivia:          Vec<Token>,
+  validation:      ValidationScratch,
   retention_limit: usize,
 }
 
@@ -161,7 +166,7 @@ impl ParserWorkspace {
     options: ParseOptions<'_>,
   ) -> Result<Document<'src>, InputError> {
     let mut document = self.parse_syntax(source)?;
-    let diagnostics = validate(&document, options);
+    let diagnostics = validate(&document, &options, &mut self.validation);
     document.push_diagnostics(diagnostics);
     self.enforce_retention_limit();
     Ok(document)
@@ -170,7 +175,9 @@ impl ParserWorkspace {
   /// Returns backing bytes retained for later parses, excluding documents.
   #[must_use]
   pub fn retained_bytes(&self) -> usize {
-    self.events.allocated_bytes() + self.trivia.capacity() * size_of::<Token>()
+    self.events.allocated_bytes()
+      + self.trivia.capacity() * size_of::<Token>()
+      + self.validation.allocated_bytes()
   }
 
   /// Sets the maximum retained scratch bytes; the default is 64 KiB.
@@ -188,9 +195,13 @@ impl ParserWorkspace {
   pub fn trim(&mut self) {
     self.events.trim();
     self.trivia = Vec::new();
+    self.validation.trim();
   }
 
   fn enforce_retention_limit(&mut self) {
+    if self.retained_bytes() > self.retention_limit {
+      self.validation.trim();
+    }
     if self.retained_bytes() > self.retention_limit {
       self.events.trim();
     }
@@ -205,6 +216,7 @@ impl Default for ParserWorkspace {
     Self {
       events:          EventBuffer::default(),
       trivia:          Vec::new(),
+      validation:      ValidationScratch::default(),
       retention_limit: 64 * 1024,
     }
   }
@@ -1020,6 +1032,7 @@ mod tests {
     let event_bytes = workspace.events.allocated_bytes()
       + workspace.trivia.capacity() * size_of::<Token>();
     assert!(event_bytes > 0);
+    assert!(workspace.retained_bytes() > event_bytes);
     workspace.set_retention_limit(event_bytes);
     assert_eq!(workspace.retained_bytes(), event_bytes);
     assert!(workspace.events.allocated_bytes() > 0);
