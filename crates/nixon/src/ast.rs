@@ -299,6 +299,22 @@ impl<'doc, 'src> Inherit<'doc, 'src> {
       }
     })
   }
+
+  /// Iterates over quoted names, such as the `"a"` in `inherit "a";`.
+  ///
+  /// These are names too: read their static value before using them.
+  pub fn quoted_identifiers(
+    self,
+  ) -> impl Iterator<Item = StringExpression<'doc, 'src>> {
+    self.0.children().filter_map(|element| {
+      match element {
+        Element::Node(node) if node.kind() == SyntaxKind::String => {
+          Some(StringExpression(node))
+        },
+        Element::Node(_) | Element::Token(_) => None,
+      }
+    })
+  }
 }
 
 impl<'doc, 'src> AttributePath<'doc, 'src> {

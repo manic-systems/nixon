@@ -274,10 +274,22 @@ fn insert_entries<'doc, 'src: 'doc>(
           scratch.insert_leaf(source, name.range());
           scratch.prefix.truncate(prefix_len);
         }
+        for name in inherit.quoted_identifiers() {
+          if let Some(static_name) = scratch.string_name(name) {
+            scratch.prefix.push(static_name);
+            scratch.insert_leaf(source, name.syntax().range());
+            scratch.prefix.truncate(prefix_len);
+          }
+        }
         if inherit
           .syntax()
           .child_nodes()
           .any(|node| node.kind() == SyntaxKind::Interpolation)
+          || inherit.quoted_identifiers().any(|name| {
+            name
+              .parts()
+              .any(|part| matches!(part, StringPart::Interpolation(_)))
+          })
         {
           diagnostics.push(Diagnostic::validation(
             DiagnosticKind::DynamicAttributeInInherit,
@@ -877,6 +889,18 @@ fn validate_entry<'doc, 'src: 'doc>(
             ));
           }
         }
+        for name in inherit.quoted_identifiers() {
+          if let Some(value) = static_string(name)
+            && !scope.contains(&value)
+          {
+            diagnostics.push(Diagnostic::validation(
+              DiagnosticKind::UndefinedVariable,
+              Severity::Error,
+              name.syntax().range(),
+              SyntaxKind::String,
+            ));
+          }
+        }
       }
     },
   }
@@ -898,6 +922,7 @@ fn collect_entry_names<'doc, 'src: 'doc>(
       AttributeEntry::Inherit(inherit) => {
         names
           .extend(inherit.identifiers().map(|name| Cow::Borrowed(name.text())));
+        names.extend(inherit.quoted_identifiers().filter_map(static_string));
       },
     }
   }
@@ -1155,6 +1180,39 @@ mod tests {
         .expect("quoted binding fixture")
         .is_valid()
     );
+  }
+
+  #[test]
+  fn validates_quoted_inherit_names() {
+    // A quoted name is looked up in the enclosing scope, like an
+    // identifier.
+    assert!(has(
+      r#"{ inherit "a"; }"#,
+      DiagnosticKind::UndefinedVariable
+    ));
+    assert!(has(
+      r#"{ inherit "a" b; }"#,
+      DiagnosticKind::UndefinedVariable
+    ));
+    assert!(!has(
+      r#"let a = 1; in { inherit "a"; }"#,
+      DiagnosticKind::UndefinedVariable
+    ));
+    // Dynamic names cannot be resolved statically.
+    assert!(!has(
+      r#"{ inherit "a${"b"}"; }"#,
+      DiagnosticKind::UndefinedVariable
+    ));
+    // Dynamic names are not allowed in inherit at all.
+    assert!(has(
+      r#"{ inherit "a${"b"}"; }"#,
+      DiagnosticKind::DynamicAttributeInInherit
+    ));
+    // Quoted names also participate in duplicate detection.
+    assert!(has(
+      r#"{ a = 1; inherit "a"; }"#,
+      DiagnosticKind::DuplicateAttribute
+    ));
   }
 
   #[test]
