@@ -16,6 +16,13 @@ use crate::{
   TextRange,
   TextSize,
   Token,
+  allocator::{
+    RecordIndex,
+    Region,
+    Slabs,
+    SlotId,
+    Slots,
+  },
 };
 
 const NONE: u32 = u32::MAX;
@@ -106,85 +113,50 @@ const fn decode_range(bytes: [u8; 8]) -> TextRange {
   )
 }
 
-const CHUNK_SHIFT: usize = 12;
-const CHUNK_LEN: usize = 1 << CHUNK_SHIFT;
-const CHUNK_MASK: usize = CHUNK_LEN - 1;
-
 pub struct ElementStore {
-  chunks: Box<[Box<[RawElement]>]>,
-  len:    usize,
+  records: Slabs<RawElement>,
 }
 
 impl ElementStore {
-  fn get(&self, index: usize) -> Option<&RawElement> {
-    if index >= self.len {
-      return None;
-    }
-    self
-      .chunks
-      .get(index >> CHUNK_SHIFT)?
-      .get(index & CHUNK_MASK)
+  fn get(&self, index: RecordIndex) -> Option<&RawElement> {
+    self.records.get(index)
   }
 }
 
 struct ElementBuilder {
-  chunks:  Vec<Box<[RawElement]>>,
-  current: Vec<RawElement>,
-  len:     u32,
+  records: Region<RawElement>,
 }
 
 impl ElementBuilder {
-  fn new() -> Self {
+  const fn new() -> Self {
     Self {
-      chunks:  Vec::new(),
-      current: Vec::with_capacity(CHUNK_LEN),
-      len:     0,
+      records: Region::new(),
     }
   }
 
+  #[expect(
+    clippy::cast_possible_truncation,
+    reason = "The element limit fits in 24 bits."
+  )]
   const fn next_id(&self) -> Result<u32, InputError> {
-    if self.len == COMPACT_NONE {
+    if self.records.len() == COMPACT_NONE as usize {
       Err(InputError::TooManyElements)
     } else {
-      Ok(self.len)
+      Ok(self.records.len() as u32)
     }
   }
 
   fn push(&mut self, element: RawElement) {
-    if self.current.len() == CHUNK_LEN {
-      let full = mem::replace(&mut self.current, Vec::with_capacity(CHUNK_LEN));
-      self.chunks.push(full.into_boxed_slice());
-    }
-    self.current.push(element);
-    self.len += 1;
-    debug_assert!(self.len <= COMPACT_NONE);
+    self.records.push(element);
   }
 
-  fn get(&self, index: usize) -> &RawElement {
-    let chunk = index >> CHUNK_SHIFT;
-    if chunk < self.chunks.len() {
-      &self.chunks[chunk][index & CHUNK_MASK]
-    } else {
-      &self.current[index & CHUNK_MASK]
-    }
+  fn get_mut(&mut self, index: RecordIndex) -> &mut RawElement {
+    self.records.get_mut(index)
   }
 
-  fn get_mut(&mut self, index: usize) -> &mut RawElement {
-    let chunk = index >> CHUNK_SHIFT;
-    if chunk < self.chunks.len() {
-      &mut self.chunks[chunk][index & CHUNK_MASK]
-    } else {
-      &mut self.current[index & CHUNK_MASK]
-    }
-  }
-
-  fn finish(mut self) -> ElementStore {
-    if !self.current.is_empty() {
-      self.chunks.push(self.current.into_boxed_slice());
-    }
+  fn finish(self) -> ElementStore {
     ElementStore {
-      chunks: self.chunks.into_boxed_slice(),
-      len:    self.len as usize,
+      records: self.records.freeze(),
     }
   }
 }
@@ -194,17 +166,6 @@ pub struct Document<'src> {
   pub(crate) source:      &'src str,
   pub(crate) elements:    ElementStore,
   pub(crate) diagnostics: Box<[Diagnostic]>,
-}
-
-impl fmt::Debug for Document<'_> {
-  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-    formatter
-      .debug_struct("Document")
-      .field("source_len", &self.source.len())
-      .field("elements", &self.elements.len)
-      .field("diagnostics", &self.diagnostics.len())
-      .finish()
-  }
 }
 
 impl<'src> Document<'src> {
@@ -238,24 +199,39 @@ impl<'src> Document<'src> {
   /// Looks up an element by its document-local identifier.
   #[must_use]
   pub fn element(&self, id: ElementId) -> Option<Element<'_, 'src>> {
-    let raw = self.elements.get(id.0 as usize)?;
-    Some(if raw.kind.is_token() {
+    let raw = self.elements.get(RecordIndex::new(id.0 as usize))?;
+    Some(self.element_view(id, raw.kind))
+  }
+
+  const fn element_view(
+    &self,
+    id: ElementId,
+    kind: SyntaxKind,
+  ) -> Element<'_, 'src> {
+    if kind.is_token() {
       Element::Token(TokenNode { document: self, id })
     } else {
       Element::Node(Node { document: self, id })
-    })
+    }
   }
 
   /// Returns the number of nodes and tokens in the document.
   #[must_use]
   pub const fn element_count(&self) -> usize {
-    self.elements.len
+    self.elements.records.len()
   }
 
   /// Returns all syntax and validation diagnostics.
   #[must_use]
   pub fn diagnostics(&self) -> &[Diagnostic] {
     &self.diagnostics
+  }
+
+  /// Returns allocated backing bytes, excluding source text and this value.
+  #[must_use]
+  pub fn allocated_bytes(&self) -> usize {
+    self.elements.records.allocated_bytes()
+      + self.diagnostics.len() * size_of::<Diagnostic>()
   }
 
   /// Returns whether parsing and validation found no errors.
@@ -267,11 +243,12 @@ impl<'src> Document<'src> {
       .all(|diagnostic| diagnostic.severity() != Severity::Error)
   }
 
+  #[inline]
   #[expect(clippy::expect_used, reason = "Only this document supplies the ID.")]
   fn raw(&self, id: ElementId) -> &RawElement {
     self
       .elements
-      .get(id.0 as usize)
+      .get(RecordIndex::new(id.0 as usize))
       .expect("element identifier belongs to this document")
   }
 
@@ -284,6 +261,17 @@ impl<'src> Document<'src> {
     combined.extend_from_slice(&self.diagnostics);
     combined.extend(diagnostics);
     self.diagnostics = combined.into_boxed_slice();
+  }
+}
+
+impl fmt::Debug for Document<'_> {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter
+      .debug_struct("Document")
+      .field("source_len", &self.source.len())
+      .field("elements", &self.elements.records.len())
+      .field("diagnostics", &self.diagnostics.len())
+      .finish()
   }
 }
 
@@ -404,7 +392,7 @@ impl<'doc, 'src> Node<'doc, 'src> {
     let next = self
       .document
       .elements
-      .get(candidate as usize)
+      .get(RecordIndex::new(candidate as usize))
       .filter(|element| element.parent() == self.id.get())
       .map_or(NONE, |_| candidate);
     Children {
@@ -505,6 +493,7 @@ pub struct Children<'doc, 'src> {
 impl<'doc, 'src> Iterator for Children<'doc, 'src> {
   type Item = Element<'doc, 'src>;
 
+  #[inline]
   fn next(&mut self) -> Option<Self::Item> {
     if self.next == NONE {
       return None;
@@ -512,7 +501,7 @@ impl<'doc, 'src> Iterator for Children<'doc, 'src> {
     let id = ElementId::new(self.next);
     let raw = self.document.raw(id);
     self.next = raw.next_sibling();
-    self.document.element(id)
+    Some(self.document.element_view(id, raw.kind))
   }
 }
 
@@ -603,64 +592,42 @@ impl Event {
   }
 }
 
+#[derive(Default)]
 pub struct EventBuffer {
-  chunks:  Vec<Option<Box<[Event]>>>,
-  current: Vec<Event>,
-  len:     usize,
+  records: Slots<Event>,
+  frames:  Vec<Frame>,
+  kinds:   Vec<SyntaxKind>,
 }
 
 impl EventBuffer {
-  pub(crate) fn with_source_capacity(source_len: usize) -> Self {
-    Self {
-      chunks:  Vec::with_capacity(source_len / (CHUNK_LEN * 2)),
-      current: Vec::with_capacity(CHUNK_LEN),
-      len:     0,
-    }
+  pub(crate) fn push(&mut self, event: Event) -> SlotId {
+    self.records.push(event)
   }
 
-  pub(crate) const fn len(&self) -> usize {
-    self.len
+  pub(crate) fn get_mut(&mut self, slot: SlotId) -> &mut Event {
+    self.records.get_mut(slot)
   }
 
-  pub(crate) fn push(&mut self, event: Event) {
-    if self.current.len() == CHUNK_LEN {
-      let full = mem::replace(&mut self.current, Vec::with_capacity(CHUNK_LEN));
-      self.chunks.push(Some(full.into_boxed_slice()));
-    }
-    self.current.push(event);
-    self.len += 1;
+  pub(crate) fn reset(&mut self) {
+    self.records.reset();
+    self.frames.clear();
+    self.kinds.clear();
   }
 
-  #[expect(clippy::expect_used, reason = "The caller uses only live chunks.")]
-  pub(crate) fn get_mut(&mut self, index: usize) -> &mut Event {
-    let chunk = index >> CHUNK_SHIFT;
-    if chunk < self.chunks.len() {
-      &mut self.chunks[chunk]
-        .as_mut()
-        .expect("event chunk is still live")[index & CHUNK_MASK]
-    } else {
-      &mut self.current[index & CHUNK_MASK]
-    }
+  pub(crate) fn trim(&mut self) {
+    self.records.trim();
+    self.frames = Vec::new();
+    self.kinds = Vec::new();
   }
 
-  fn seal(&mut self) {
-    if !self.current.is_empty() {
-      let current = mem::take(&mut self.current);
-      self.chunks.push(Some(current.into_boxed_slice()));
-    }
+  pub(crate) fn set_retention_limit(&mut self, bytes: usize) {
+    self.records.set_retention_limit(bytes);
   }
 
-  #[expect(clippy::expect_used, reason = "The caller uses only live chunks.")]
-  fn get(&self, index: usize) -> Event {
-    self.chunks[index >> CHUNK_SHIFT]
-      .as_ref()
-      .expect("event chunk is still live")[index & CHUNK_MASK]
-  }
-
-  fn release_through(&mut self, index: usize) {
-    if index & CHUNK_MASK == CHUNK_MASK {
-      self.chunks[index >> CHUNK_SHIFT] = None;
-    }
+  pub(crate) fn allocated_bytes(&self) -> usize {
+    self.records.allocated_bytes()
+      + self.frames.capacity() * size_of::<Frame>()
+      + self.kinds.capacity() * size_of::<SyntaxKind>()
   }
 }
 
@@ -670,99 +637,141 @@ struct Frame {
   last_child: u32,
 }
 
-#[expect(
-  clippy::expect_used,
-  reason = "Each finish event has a matching start event."
-)]
 pub fn build_tree(
   events: &mut EventBuffer,
 ) -> Result<ElementStore, InputError> {
-  events.seal();
-  let mut elements = ElementBuilder::new();
-  let mut stack: Vec<Frame> = Vec::with_capacity(32);
-  let mut kinds = Vec::with_capacity(4);
-  let mut last_end = TextSize::new(0);
+  let mut builder = TreeBuilder::new(
+    &mut events.records,
+    mem::take(&mut events.frames),
+    mem::take(&mut events.kinds),
+  );
+  let result = builder.build();
+  builder.frames.clear();
+  builder.forward_kinds.clear();
+  events.frames = builder.frames;
+  events.kinds = builder.forward_kinds;
+  result.map(|()| builder.elements.finish())
+}
 
-  for index in 0..events.len() {
-    let event = events.get(index);
-    match event.tag {
-      EventTag::Start if event.start_kind().is_none() => {},
-      EventTag::Start => {
-        let mut cursor = index;
-        loop {
-          let event = events.get_mut(cursor);
-          if event.tag != EventTag::Start {
-            break;
-          }
-          if let Some(kind) = event.take_start_kind() {
-            kinds.push(kind);
-          }
-          let Some(distance) = event.forward_parent() else {
-            break;
-          };
-          cursor += distance;
-        }
-        for &kind in kinds.iter().rev() {
-          start_element(&mut elements, &mut stack, kind, last_end)?;
-        }
-        kinds.clear();
-      },
-      EventTag::Token => {
-        let token = Token::new(event.kind, decode_range(event.data));
-        let id = elements.next_id()?;
-        let parent = stack.last().map_or(NONE, |frame| frame.element);
-        elements.push(RawElement::new(token.kind(), token.range(), parent));
-        link_child(&mut elements, &mut stack, id);
-        last_end = token.range().end();
-      },
-      EventTag::Finish => {
-        let frame = stack
-          .pop()
-          .expect("parser emitted an unmatched finish event");
-        let element = elements.get_mut(frame.element as usize);
-        element.set_range(TextRange::new(element.range().start(), last_end));
-      },
+struct TreeBuilder<'scratch> {
+  records:       &'scratch mut Slots<Event>,
+  frames:        Vec<Frame>,
+  forward_kinds: Vec<SyntaxKind>,
+  elements:      ElementBuilder,
+  position:      TextSize,
+}
+
+impl<'scratch> TreeBuilder<'scratch> {
+  const fn new(
+    records: &'scratch mut Slots<Event>,
+    frames: Vec<Frame>,
+    forward_kinds: Vec<SyntaxKind>,
+  ) -> Self {
+    Self {
+      records,
+      frames,
+      forward_kinds,
+      elements: ElementBuilder::new(),
+      position: TextSize::new(0),
     }
-    events.release_through(index);
   }
-  debug_assert!(stack.is_empty());
-  Ok(elements.finish())
-}
 
-fn start_element(
-  elements: &mut ElementBuilder,
-  stack: &mut Vec<Frame>,
-  kind: SyntaxKind,
-  position: TextSize,
-) -> Result<(), InputError> {
-  let id = elements.next_id()?;
-  let parent = stack.last().map_or(NONE, |frame| frame.element);
-  elements.push(RawElement::new(
-    kind,
-    TextRange::new(position, position),
-    parent,
-  ));
-  link_child(elements, stack, id);
-  stack.push(Frame {
-    element:    id,
-    last_child: NONE,
-  });
-  Ok(())
-}
-
-fn link_child(elements: &mut ElementBuilder, stack: &mut [Frame], child: u32) {
-  let Some(parent) = stack.last_mut() else {
-    return;
-  };
-  let child_start = elements.get(child as usize).range().start();
-  let parent_element = elements.get_mut(parent.element as usize);
-  if parent.last_child == NONE {
-    parent_element
-      .set_range(TextRange::new(child_start, parent_element.range().end()));
-  } else {
-    elements
-      .get_mut(parent.last_child as usize)
-      .set_next_sibling(child);
+  fn build(&mut self) -> Result<(), InputError> {
+    for index in 0..self.records.len() {
+      let index = RecordIndex::new(index);
+      let event = *self.records.get_index(index);
+      match event.tag {
+        EventTag::Start if event.start_kind().is_none() => {},
+        EventTag::Start => self.start_chain(Slots::<Event>::slot(index))?,
+        EventTag::Token => {
+          self.push_token(Token::new(event.kind, decode_range(event.data)))?;
+        },
+        EventTag::Finish => self.finish_node(),
+      }
+      self.records.release_through(index);
+    }
+    debug_assert!(self.frames.is_empty());
+    Ok(())
   }
-  parent.last_child = child;
+
+  fn start_chain(&mut self, mut cursor: SlotId) -> Result<(), InputError> {
+    loop {
+      let event = self.records.get_mut(cursor);
+      if event.tag != EventTag::Start {
+        break;
+      }
+      if let Some(kind) = event.take_start_kind() {
+        self.forward_kinds.push(kind);
+      }
+      let Some(distance) = event.forward_parent() else {
+        break;
+      };
+      cursor = cursor.advance(distance);
+    }
+    while let Some(kind) = self.forward_kinds.pop() {
+      self.start_node(kind)?;
+    }
+    Ok(())
+  }
+
+  fn start_node(&mut self, kind: SyntaxKind) -> Result<(), InputError> {
+    let id = self.elements.next_id()?;
+    let parent = self.frames.last().map_or(NONE, |frame| frame.element);
+    self.elements.push(RawElement::new(
+      kind,
+      TextRange::new(self.position, self.position),
+      parent,
+    ));
+    self.link_child(id, self.position);
+    self.frames.push(Frame {
+      element:    id,
+      last_child: NONE,
+    });
+    Ok(())
+  }
+
+  fn push_token(&mut self, token: Token) -> Result<(), InputError> {
+    let id = self.elements.next_id()?;
+    let parent = self.frames.last().map_or(NONE, |frame| frame.element);
+    self
+      .elements
+      .push(RawElement::new(token.kind(), token.range(), parent));
+    self.link_child(id, token.range().start());
+    self.position = token.range().end();
+    Ok(())
+  }
+
+  #[expect(
+    clippy::expect_used,
+    reason = "Each finish event has a matching start event."
+  )]
+  fn finish_node(&mut self) {
+    let frame = self
+      .frames
+      .pop()
+      .expect("parser emitted an unmatched finish event");
+    let element = self
+      .elements
+      .get_mut(RecordIndex::new(frame.element as usize));
+    element.set_range(TextRange::new(element.range().start(), self.position));
+  }
+
+  fn link_child(&mut self, child: u32, child_start: TextSize) {
+    let Some(parent) = self.frames.last_mut() else {
+      return;
+    };
+    if parent.last_child == NONE {
+      let parent_element = self
+        .elements
+        .get_mut(RecordIndex::new(parent.element as usize));
+      parent_element
+        .set_range(TextRange::new(child_start, parent_element.range().end()));
+    } else {
+      self
+        .elements
+        .get_mut(RecordIndex::new(parent.last_child as usize))
+        .set_next_sibling(child);
+    }
+    parent.last_child = child;
+  }
 }

@@ -5,6 +5,8 @@
 
 extern crate alloc;
 
+mod allocator;
+
 pub mod ast;
 mod diagnostic;
 mod kind;
@@ -28,6 +30,7 @@ pub use lexer::{
 };
 pub use parser::{
   ParseOptions,
+  ParserWorkspace,
   UrlLiteralPolicy,
   parse,
   parse_bytes,

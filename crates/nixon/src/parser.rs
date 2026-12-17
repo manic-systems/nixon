@@ -10,6 +10,7 @@ use crate::{
   TextSize,
   Token,
   Tokenizer,
+  allocator::SlotId,
   tokenize,
   tree::{
     Event,
@@ -75,10 +76,9 @@ pub fn parse(source: &str) -> Result<Document<'_>, InputError> {
 /// Returns [`InputError::TooLarge`] when the source cannot be represented with
 /// compact offsets. Syntax errors are retained in the returned document.
 pub fn parse_syntax(source: &str) -> Result<Document<'_>, InputError> {
-  if source.len() > TextSize::MAX.as_usize() {
-    return Err(InputError::TooLarge);
-  }
-  Parser::new(source).parse()
+  let mut events = EventBuffer::default();
+  events.set_retention_limit(0);
+  parse_in(source, &mut events, &mut Vec::new())
 }
 
 /// Parses one Nix expression with explicit feature and validation settings.
@@ -111,33 +111,146 @@ pub fn parse_bytes(source: &[u8]) -> Result<Document<'_>, InputError> {
   parse(source)
 }
 
-struct Parser<'src> {
+/// Reusable parser scratch storage; returned documents own their allocations.
+pub struct ParserWorkspace {
+  events:          EventBuffer,
+  trivia:          Vec<Token>,
+  retention_limit: usize,
+}
+
+impl ParserWorkspace {
+  /// Parses with default language validation.
+  ///
+  /// # Errors
+  ///
+  /// Returns an input error when compact offsets or links cannot represent
+  /// it.
+  pub fn parse<'src>(
+    &mut self,
+    source: &'src str,
+  ) -> Result<Document<'src>, InputError> {
+    self.parse_with_options(source, ParseOptions::default())
+  }
+
+  /// Parses syntax without language validation.
+  ///
+  /// # Errors
+  ///
+  /// Returns an input error when compact offsets or links cannot represent
+  /// it.
+  pub fn parse_syntax<'src>(
+    &mut self,
+    source: &'src str,
+  ) -> Result<Document<'src>, InputError> {
+    let result = parse_in(source, &mut self.events, &mut self.trivia);
+    self.events.reset();
+    self.trivia.clear();
+    self.enforce_retention_limit();
+    result
+  }
+
+  /// Parses with explicit language validation settings.
+  ///
+  /// # Errors
+  ///
+  /// Returns an input error when compact offsets or links cannot represent
+  /// it.
+  pub fn parse_with_options<'src>(
+    &mut self,
+    source: &'src str,
+    options: ParseOptions<'_>,
+  ) -> Result<Document<'src>, InputError> {
+    let mut document = self.parse_syntax(source)?;
+    let diagnostics = validate(&document, options);
+    document.push_diagnostics(diagnostics);
+    self.enforce_retention_limit();
+    Ok(document)
+  }
+
+  /// Returns backing bytes retained for later parses, excluding documents.
+  #[must_use]
+  pub fn retained_bytes(&self) -> usize {
+    self.events.allocated_bytes() + self.trivia.capacity() * size_of::<Token>()
+  }
+
+  /// Sets the maximum retained scratch bytes; the default is 64 KiB.
+  ///
+  /// This bounds idle storage, not peak parsing memory. Zero disables
+  /// retention.
+  pub fn set_retention_limit(&mut self, bytes: usize) {
+    self.retention_limit = bytes;
+    self.events.set_retention_limit(bytes);
+    self.enforce_retention_limit();
+  }
+
+  /// Releases all idle scratch allocations without affecting existing
+  /// documents.
+  pub fn trim(&mut self) {
+    self.events.trim();
+    self.trivia = Vec::new();
+  }
+
+  fn enforce_retention_limit(&mut self) {
+    if self.retained_bytes() > self.retention_limit {
+      self.events.trim();
+    }
+    if self.retained_bytes() > self.retention_limit {
+      self.trivia = Vec::new();
+    }
+  }
+}
+
+impl Default for ParserWorkspace {
+  fn default() -> Self {
+    Self {
+      events:          EventBuffer::default(),
+      trivia:          Vec::new(),
+      retention_limit: 64 * 1024,
+    }
+  }
+}
+
+fn parse_in<'src>(
+  source: &'src str,
+  events: &mut EventBuffer,
+  trivia: &mut Vec<Token>,
+) -> Result<Document<'src>, InputError> {
+  if source.len() > TextSize::MAX.as_usize() {
+    return Err(InputError::TooLarge);
+  }
+  Parser::new(source, events, trivia).parse()
+}
+
+#[derive(Clone, Copy)]
+struct Marker(SlotId);
+
+#[derive(Clone, Copy)]
+struct CompletedMarker(SlotId);
+
+struct Parser<'src, 'scratch> {
   source:      &'src str,
   tokenizer:   Tokenizer<'src>,
   current:     Token,
-  trivia:      Vec<Token>,
-  events:      EventBuffer,
+  trivia:      &'scratch mut Vec<Token>,
+  events:      &'scratch mut EventBuffer,
   diagnostics: Vec<Diagnostic>,
   depth:       u16,
 }
 
-#[derive(Clone, Copy)]
-struct Marker(usize);
-
-#[derive(Clone, Copy)]
-struct CompletedMarker(usize);
-
-impl<'src> Parser<'src> {
-  fn new(source: &'src str) -> Self {
+impl<'src, 'scratch> Parser<'src, 'scratch> {
+  fn new(
+    source: &'src str,
+    events: &'scratch mut EventBuffer,
+    trivia: &'scratch mut Vec<Token>,
+  ) -> Self {
     let mut tokenizer = tokenize(source);
-    let mut trivia = Vec::new();
-    let current = next_significant(&mut tokenizer, &mut trivia);
+    let current = next_significant(&mut tokenizer, trivia);
     Self {
       source,
       tokenizer,
       current,
       trivia,
-      events: EventBuffer::with_source_capacity(source.len()),
+      events,
       diagnostics: Vec::new(),
       depth: 0,
     }
@@ -155,7 +268,7 @@ impl<'src> Parser<'src> {
     }
     self.flush_trivia();
     self.complete(root, SyntaxKind::Root);
-    let elements = build_tree(&mut self.events)?;
+    let elements = build_tree(self.events)?;
     Ok(Document::new(self.source, elements, self.diagnostics))
   }
 
@@ -555,7 +668,12 @@ impl<'src> Parser<'src> {
   }
 
   fn looks_like_formal_set(&self) -> bool {
-    match (self.nth_kind(1), self.nth_kind(2), self.nth_kind(3)) {
+    let mut lookahead = self.lookahead();
+    match (
+      lookahead.next().unwrap_or(SyntaxKind::Eof),
+      lookahead.next().unwrap_or(SyntaxKind::Eof),
+      lookahead.next().unwrap_or(SyntaxKind::Eof),
+    ) {
       (SyntaxKind::Identifier, SyntaxKind::Comma | SyntaxKind::Question, _) => {
         true
       },
@@ -575,31 +693,35 @@ impl<'src> Parser<'src> {
     if index == 0 {
       return self.current.kind();
     }
+    self.lookahead().nth(index - 1).unwrap_or(SyntaxKind::Eof)
+  }
+
+  fn lookahead(&self) -> impl Iterator<Item = SyntaxKind> {
     let mut tokenizer = self.tokenizer.clone();
-    from_fn(|| tokenizer.next_compact())
+    from_fn(move || tokenizer.next_compact())
       .filter(|token| !token.kind().is_trivia())
-      .nth(index - 1)
-      .map_or(SyntaxKind::Eof, Token::kind)
+      .map(Token::kind)
   }
 
+  #[inline(never)]
   fn start(&mut self) -> Marker {
-    let position = self.events.len();
-    self.events.push(Event::start());
-    Marker(position)
+    Marker(self.events.push(Event::start()))
   }
 
+  #[inline(never)]
   fn complete(&mut self, marker: Marker, kind: SyntaxKind) -> CompletedMarker {
     self.events.get_mut(marker.0).set_start_kind(kind);
     self.events.push(Event::finish());
     CompletedMarker(marker.0)
   }
 
+  #[inline(never)]
   fn precede(&mut self, completed: CompletedMarker) -> Marker {
     let marker = self.start();
     self
       .events
       .get_mut(completed.0)
-      .set_forward_parent(marker.0 - completed.0);
+      .set_forward_parent(marker.0.offset_from(completed.0));
     marker
   }
 
@@ -627,7 +749,7 @@ impl<'src> Parser<'src> {
     if !self.at(SyntaxKind::Eof) {
       self.events.push(Event::token(self.current));
       self.trivia.clear();
-      self.current = next_significant(&mut self.tokenizer, &mut self.trivia);
+      self.current = next_significant(&mut self.tokenizer, self.trivia);
     }
   }
 
@@ -851,6 +973,57 @@ mod tests {
       parse_syntax("{ x = missing; x = 2; }").expect("small UTF-8 fixture");
     assert!(document.is_valid());
     assert_eq!(document.root().text(), "{ x = missing; x = 2; }");
+  }
+
+  #[test]
+  fn workspace_documents_survive_reuse_and_trim() {
+    let mut workspace = ParserWorkspace::default();
+    let source = format!("[{}]", "0 ".repeat(5000));
+    let first = workspace.parse(&source).expect("large list fixture");
+    assert!(first.is_valid());
+    assert_eq!(first.root().text(), source);
+    assert!(first.allocated_bytes() >= first.element_count() * 15);
+    {
+      let other_source = format!("let name = {}; in name", 42);
+      let second = workspace.parse(&other_source).expect("independent source");
+      assert!(second.is_valid());
+      assert_eq!(second.root().text(), other_source);
+    }
+    assert!(workspace.retained_bytes() > 0);
+    assert!(workspace.retained_bytes() <= 64 * 1024);
+    workspace.trim();
+    assert_eq!(workspace.retained_bytes(), 0);
+    assert_eq!(first.root().text(), source);
+    for index in 0..first.element_count() {
+      let id =
+        crate::ElementId::new(u32::try_from(index).expect("fixture index"));
+      assert_eq!(first.element(id).expect("live element").id(), id);
+    }
+    workspace.set_retention_limit(0);
+    let malformed = workspace
+      .parse("{ broken = ; }")
+      .expect("recoverable syntax");
+    assert!(!malformed.is_valid());
+    assert_eq!(workspace.retained_bytes(), 0);
+    let next = workspace.parse("1").expect("source after malformed input");
+    assert!(next.is_valid());
+    assert_eq!(workspace.retained_bytes(), 0);
+  }
+
+  #[test]
+  fn lowering_retention_preserves_scratch_that_still_fits() {
+    let mut workspace = ParserWorkspace::default();
+    let document = workspace
+      .parse("let x = 1; in x + 2")
+      .expect("small fixture");
+    assert!(document.is_valid());
+    let event_bytes = workspace.events.allocated_bytes()
+      + workspace.trivia.capacity() * size_of::<Token>();
+    assert!(event_bytes > 0);
+    workspace.set_retention_limit(event_bytes);
+    assert_eq!(workspace.retained_bytes(), event_bytes);
+    assert!(workspace.events.allocated_bytes() > 0);
+    assert_eq!(document.root().text(), "let x = 1; in x + 2");
   }
 
   #[test]
