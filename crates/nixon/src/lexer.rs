@@ -407,7 +407,10 @@ impl<'src> Tokenizer<'src> {
       if self.starts_with(b"${") || self.starts_with(b"\"") {
         break;
       }
-      if self.starts_with(b"\\") {
+      // `$$` is literal text, so its second `$` cannot open an interpolation.
+      if self.starts_with(b"$$") {
+        self.position += 2;
+      } else if self.starts_with(b"\\") {
         self.position += 1;
         if self.position < self.source.len() {
           self.bump_char();
@@ -439,6 +442,10 @@ impl<'src> Tokenizer<'src> {
     while self.position < self.source.len() {
       if self.starts_with(b"${") {
         break;
+      }
+      if self.starts_with(b"$$") {
+        self.position += 2;
+        continue;
       }
       if self.starts_with(b"''") {
         if self.starts_with(b"'''") || self.starts_with(b"''$") {
@@ -663,7 +670,10 @@ fn scan_uri(bytes: &[u8], start: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-  use alloc::string::String;
+  use alloc::{
+    format,
+    string::String,
+  };
 
   use super::*;
 
@@ -806,6 +816,37 @@ mod tests {
     );
     assert_eq!(tokens[0].kind, SyntaxKind::IndentedQuote);
     assert_eq!(tokens[tokens.len() - 2].kind, SyntaxKind::IndentedQuote);
+  }
+
+  #[test]
+  fn pairs_dollars_before_interpolation_in_strings() {
+    for (open, quote) in
+      [("\"", SyntaxKind::Quote), ("''", SyntaxKind::IndentedQuote)]
+    {
+      for literal in ["$${x}", "a$$$${x}", "$$"] {
+        let source = format!("{open}{literal}{open}");
+        assert_eq!(
+          kinds(&source),
+          [quote, SyntaxKind::StringFragment, quote, SyntaxKind::Eof],
+          "{source}"
+        );
+      }
+
+      let source = format!("{open}$$${{x}}{open}");
+      assert_eq!(
+        kinds(&source),
+        [
+          quote,
+          SyntaxKind::StringFragment,
+          SyntaxKind::InterpolationStart,
+          SyntaxKind::Identifier,
+          SyntaxKind::RightBrace,
+          quote,
+          SyntaxKind::Eof,
+        ],
+        "{source}"
+      );
+    }
   }
 
   #[test]
