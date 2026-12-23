@@ -674,13 +674,20 @@ fn validate_expression_inner<'doc, 'src: 'doc>(
         validate_expression(expression, scope, diagnostics);
       }
     },
-    Expression::Assert(assertion) => {
-      validate_pair(
-        assertion.condition(),
-        assertion.body(),
-        scope,
-        diagnostics,
-      );
+    Expression::Assert(mut assertion) => {
+      loop {
+        if let Some(condition) = assertion.condition() {
+          validate_expression(condition, scope, diagnostics);
+        }
+        match assertion.body() {
+          Some(Expression::Assert(next)) => assertion = next,
+          Some(body) => {
+            validate_expression(body, scope, diagnostics);
+            break;
+          },
+          None => break,
+        }
+      }
     },
     Expression::With(with) => {
       if let Some(scope_expression) = with.scope() {

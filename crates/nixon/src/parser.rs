@@ -325,12 +325,22 @@ impl<'src, 'scratch> Parser<'src, 'scratch> {
       return self.complete(marker, SyntaxKind::Lambda);
     }
     if self.at(SyntaxKind::AssertKeyword) {
-      let marker = self.start();
-      self.bump();
+      let first = self.start();
+      let mut rest = Vec::new();
+      loop {
+        self.bump();
+        self.parse_expression();
+        self.expect(SyntaxKind::Semicolon);
+        if !self.at(SyntaxKind::AssertKeyword) {
+          break;
+        }
+        rest.push(self.start());
+      }
       self.parse_expression();
-      self.expect(SyntaxKind::Semicolon);
-      self.parse_expression();
-      return self.complete(marker, SyntaxKind::Assert);
+      for marker in rest.into_iter().rev() {
+        self.complete(marker, SyntaxKind::Assert);
+      }
+      return self.complete(first, SyntaxKind::Assert);
     }
     if self.at(SyntaxKind::WithKeyword) {
       let marker = self.start();
@@ -1037,6 +1047,21 @@ mod tests {
     assert_eq!(workspace.retained_bytes(), event_bytes);
     assert!(workspace.events.allocated_bytes() > 0);
     assert_eq!(document.root().text(), "let x = 1; in x + 2");
+  }
+
+  #[test]
+  fn parses_long_assert_chains_without_cascading_errors() {
+    let prefix = "assert true; ".repeat(1_000);
+    assert_valid(&format!("{prefix}assert \"test\" == \"test\"; 1"));
+
+    let source = format!("{prefix}assert missingCondition; missingBody");
+    let document = parse(&source).expect("small UTF-8 fixture");
+    let kinds: Vec<_> = document
+      .diagnostics()
+      .iter()
+      .map(|diagnostic| diagnostic.kind())
+      .collect();
+    assert_eq!(kinds, [DiagnosticKind::UndefinedVariable; 2]);
   }
 
   #[test]
